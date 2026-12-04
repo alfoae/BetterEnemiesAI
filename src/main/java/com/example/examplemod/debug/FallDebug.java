@@ -442,7 +442,7 @@ public final class FallDebug {
             DebugLog.log(DebugLog.Cat.FALL, mob, msg);
             Player player = PursuitEnemyBehavior.getTrackedPlayer(mob);
             if (player != null) {
-                PursuitEnemyBehavior.sendChatOnly(player, "[DEBUG FALL] " + msg);
+
             }
         } catch (RuntimeException ignored) {
             // тільки дебаг

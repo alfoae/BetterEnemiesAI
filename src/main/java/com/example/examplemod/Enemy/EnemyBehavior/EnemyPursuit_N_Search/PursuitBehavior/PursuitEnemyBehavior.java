@@ -87,7 +87,7 @@ public class PursuitEnemyBehavior extends Goal {
     public PursuitEnemyBehavior(Mob mob, boolean supportsSearchBehavior) {
         this.mob = mob;
         this.supportsSearchBehavior = supportsSearchBehavior;
-        this.setFlags(EnumSet.noneOf(Goal.Flag.class));
+        this.setFlags(EnumSet.noneOf(Flag.class));
     }
 
     /**
@@ -189,27 +189,6 @@ public class PursuitEnemyBehavior extends Goal {
         return false;
     }
 
-    /**
-     * ТИМЧАСОВИЙ DEBUG-ЛОГ: відправляє повідомлення в чат гравцю-цілі.
-     * public — щоб {@code EnemyBreak_N_BuildUtils} (інший пакет) міг переюзати цей самий метод
-     * замість власної копії. Видалити всі виклики debugMsg (і сам метод) після завершення тестування.
-     */
-    public static void debugMsg(Player player, String msg) {
-        // Дзеркало у файл debug-логу + однакові повідомлення в чат не частіше разу/с (див. DebugLog.chat).
-        if (com.example.examplemod.debug.DebugLog.chat(player.getName().getString(), msg)) {
-            player.sendSystemMessage(net.minecraft.network.chat.Component.literal(msg));
-        }
-    }
-
-    /**
-     * Лише чат (без дзеркала у файл) - для викликів, які вже самі записали рядок у лог з тегом моба.
-     */
-    public static void sendChatOnly(Player player, String msg) {
-        if (com.example.examplemod.debug.DebugLog.chatAllowed(msg)) {
-            player.sendSystemMessage(net.minecraft.network.chat.Component.literal(msg));
-        }
-    }
-
     @Override
     public boolean canUse() {
         return findCandidatePlayer() != null;
@@ -288,22 +267,7 @@ public class PursuitEnemyBehavior extends Goal {
         // затримка в 1 тік (~50мс) на суто візуальному прапорці непомітна й нічого не ламає.
         Run_N_JumpUtils.applyDefaultRun(this.mob);
 
-        boolean isNewEntry = !MEMORY.containsKey(this.mob); // ТИМЧАСОВИЙ DEBUG
         MemoryData data = MEMORY.computeIfAbsent(this.mob, m -> new MemoryData());
-
-        // ТИМЧАСОВИЙ DEBUG: перший тік цього моба у всій системі памʼяті - показує, чи взагалі
-        // (і коли) моб потрапляє в цю систему, і чи вже стоїть ванільна mob.getTarget() на той
-        // момент (вона потрібна, щоб canUse()/findCandidatePlayer() спрацювали).
-        if (isNewEntry) {
-            Player vanillaTarget = (this.mob.getTarget() instanceof Player p) ? p : null;
-            if (vanillaTarget != null) {
-                debugMsg(vanillaTarget, "[DEBUG] Перший тік памʼяті. mob.getTarget()="
-                        + vanillaTarget.getName().getString() + " моб=" + this.mob.blockPosition());
-            } else if (!this.mob.level().players().isEmpty()) {
-                debugMsg(this.mob.level().players().get(0),
-                        "[DEBUG] Перший тік памʼяті, АЛЕ mob.getTarget()=null. моб=" + this.mob.blockPosition());
-            }
-        }
 
         // GOING_TO_LAST_SEEN і SEARCHING мають свою окрему логіку тіку.
         if (data.state == State.GOING_TO_LAST_SEEN) {
@@ -317,16 +281,6 @@ public class PursuitEnemyBehavior extends Goal {
 
         Player player = findCandidatePlayer();
         if (player == null) {
-            // ТИМЧАСОВИЙ DEBUG: throttled - якщо це спливає довго поки моб явно атакує на
-            // вигляд, значить mob.getTarget() (ВАНІЛЬНА ціль) чомусь не встановлена або
-            // невалідна (isValidTarget: не спектатор/креатив, живий) - уся система пам'яті
-            // залежить від неї як від точки входу.
-            if (this.mob.tickCount % 20 == 0 && !this.mob.level().players().isEmpty()) {
-                debugMsg(this.mob.level().players().get(0), String.format(
-                        "[DEBUG] findCandidatePlayer()=null. mob.getTarget()=%s стан_памяті=%s моб=%s",
-                        this.mob.getTarget() != null ? this.mob.getTarget().getName().getString() : "null",
-                        data.state, this.mob.blockPosition()));
-            }
             return;
         }
 
@@ -343,9 +297,6 @@ public class PursuitEnemyBehavior extends Goal {
             // (reinforceTarget, lastVisiblePos тощо) відразу відпрацювали для НОВОЇ цілі.
             Player closerVisible = findCloserVisiblePlayer(player, followRangeSq);
             if (closerVisible != null) {
-                debugMsg(closerVisible, String.format(
-                        "[DEBUG] Re-aggro: closer visible player stole aggro (%.1f -> %.1f blocks)",
-                        Math.sqrt(distSq), Math.sqrt(this.mob.distanceToSqr(closerVisible))));
                 player = closerVisible;
                 distSq = this.mob.distanceToSqr(player);
             }
@@ -357,18 +308,6 @@ public class PursuitEnemyBehavior extends Goal {
             // Оновлюємо lastVisiblePos ТІЛЬКИ коли моб реально бачить гравця (не через стіну).
             if (this.mob.getSensing().hasLineOfSight(player)) {
                 data.lastVisiblePos = player.position();
-            }
-
-            // ТИМЧАСОВИЙ DEBUG: раз на секунду під час CHASING - жива дистанція проти
-            // FOLLOW_RANGE і жива позиція гравця, якою зараз годується getChasePosition().
-            // Мета: підтвердити, що стан справді лишається CHASING (а не десь непомітно
-            // перескакує в GOING_TO_LAST_SEEN) поки гравець рухається "на тій самій висоті".
-            if (this.mob.tickCount % 20 == 0) {
-                debugMsg(player, String.format(
-                        "[DEBUG] CHASING. dist=%.1f/%.1f(follow) моб=%.1f %.1f %.1f гравець=%.1f %.1f %.1f",
-                        Math.sqrt(distSq), followRange,
-                        this.mob.getX(), this.mob.getY(), this.mob.getZ(),
-                        player.getX(), player.getY(), player.getZ()));
             }
         } else if (data.state == State.CHASING) {
             // Вийшов за межі FOLLOW_RANGE — фіксуємо ОСТАННЮ ВИДИМУ позицію (не поточну!).
@@ -384,8 +323,6 @@ public class PursuitEnemyBehavior extends Goal {
                 data.searchGrid.discardDebugMarker(); // про всяк випадок - не мало б бути ненульовим тут
             }
             data.searchGrid = new SearchGrid(SEARCH_DURATION_TICKS + STALE_MARGIN_TICKS);
-            debugMsg(player, String.format("[DEBUG] Entering GOING_TO_LAST_SEEN. Point: %.1f %.1f %.1f",
-                    fixedPos.x, fixedPos.y, fixedPos.z));
         }
     }
 
@@ -417,14 +354,6 @@ public class PursuitEnemyBehavior extends Goal {
         // це лише побічний ефект (позначає щось прочеканим по дорозі).
         if (data.searchGrid != null) {
             data.searchGrid.lightTick(this.mob, this.mob.level().getGameTime());
-        }
-
-        // DEBUG: "готуюсь до вистрілу" — раз на секунду коли вже в зоні натягу тетиви (≤8 блоків).
-        double distToPoint = Math.sqrt(this.mob.position().distanceToSqr(data.lastSeenPos));
-        if (distToPoint <= Math.sqrt(DRAW_BOWSTRING_DISTANCE_SQ) && data.trackedPlayer != null
-                && this.mob.tickCount % 20 == 0) {
-            debugMsg(data.trackedPlayer, String.format(
-                    "[DEBUG] Drawing bowstring. Distance to point: %.1f blocks", distToPoint));
         }
 
         double reachThresholdSq = 4.0; // ~2 блоки
@@ -459,46 +388,21 @@ public class PursuitEnemyBehavior extends Goal {
             return;
         }
 
-        // DEBUG: таймер пошуку — раз на секунду.
-        if (data.searchTicksLeft % 20 == 0) {
-            Player debugPlayer = (this.mob.getTarget() instanceof Player p) ? p
-                    : (data.trackedPlayer != null ? data.trackedPlayer : null);
-            if (debugPlayer != null) {
-                int secsLeft = data.searchTicksLeft / 20;
-                debugMsg(debugPlayer, "[DEBUG] Still SEARCHING. Time left: " + secsLeft + "s");
-            }
-        }
-
         if (data.searchGrid == null) {
-            if (data.trackedPlayer != null) {
-                debugMsg(data.trackedPlayer, "[DEBUG] Forgetting: searchGrid was null in tickSearching");
-            }
             forgetInternal(data); // про всяк випадок, не мало б статись
             return;
         }
 
-        Vec3 prevPoint = data.searchPoint;
         Vec3 newPoint = data.searchGrid.tick(this.mob, this.mob.level().getGameTime());
 
         if (newPoint == null) {
             // Вся зона в межах FOLLOW_RANGE вже оглянута напряму, гравця нема — нема сенсу
             // чекати до кінця таймера, здаємось одразу.
-            if (data.trackedPlayer != null) {
-                debugMsg(data.trackedPlayer, "[DEBUG] Forgetting: no reachable frontier point found");
-            }
             forgetInternal(data);
             return;
         }
 
         data.searchPoint = newPoint;
-        if (!newPoint.equals(prevPoint)) {
-            Player debugPlayer = (this.mob.getTarget() instanceof Player p) ? p
-                    : (data.trackedPlayer != null ? data.trackedPlayer : null);
-            if (debugPlayer != null) {
-                debugMsg(debugPlayer, String.format("[DEBUG] New search point: %.1f %.1f %.1f",
-                        newPoint.x, newPoint.y, newPoint.z));
-            }
-        }
     }
 
     /**
@@ -520,7 +424,6 @@ public class PursuitEnemyBehavior extends Goal {
         if (!this.mob.getSensing().hasLineOfSight(nearbyPlayer)) {
             return false;
         }
-        debugMsg(nearbyPlayer, "[DEBUG] Resumed CHASING (regained line of sight)");
         data.state = State.CHASING;
         data.trackedPlayer = nearbyPlayer;
         data.lastSeenPos = null;
@@ -544,17 +447,6 @@ public class PursuitEnemyBehavior extends Goal {
             data.searchGrid = new SearchGrid(SEARCH_DURATION_TICKS + STALE_MARGIN_TICKS);
         }
         data.searchPoint = data.searchGrid.tick(this.mob, this.mob.level().getGameTime());
-        // DEBUG: миттєвий лог старту SEARCHING - не чекаємо секунду до першого періодичного
-        // повідомлення, щоб бачити навіть дуже коротке перебування в цьому стані.
-        if (data.trackedPlayer != null) {
-            if (data.searchPoint != null) {
-                debugMsg(data.trackedPlayer, String.format(
-                        "[DEBUG] SEARCHING started. First point: %.1f %.1f %.1f",
-                        data.searchPoint.x, data.searchPoint.y, data.searchPoint.z));
-            } else {
-                debugMsg(data.trackedPlayer, "[DEBUG] SEARCHING started but tick() returned null immediately");
-            }
-        }
     }
 
     /**
@@ -568,15 +460,6 @@ public class PursuitEnemyBehavior extends Goal {
     }
 
     private void forgetInternal(MemoryData data) {
-        // ТИМЧАСОВИЙ DEBUG: логуємо ДО занулення - це єдина спільна точка входу в FORGOTTEN з
-        // усіх гілок (GOING_TO_LAST_SEEN/SEARCHING/тощо), тож без потреби латати кожен виклик
-        // forgetInternal(...) окремо. Якщо це спрацьовує часто і одразу після - показує, що
-        // моб постійно "забуває" гравця замість стабільного відстеження.
-        if (data.trackedPlayer != null) {
-            debugMsg(data.trackedPlayer, "[DEBUG] FORGOTTEN. Був стан=" + data.state
-                    + " trackedPlayer=" + data.trackedPlayer.getName().getString()
-                    + " моб=" + this.mob.blockPosition());
-        }
         data.state = State.FORGOTTEN;
         data.trackedPlayer = null;
         data.lastVisiblePos = null;
@@ -620,7 +503,7 @@ public class PursuitEnemyBehavior extends Goal {
         /**
          * Пер-мобовий диспетчер {@link SearchGrid} над спільним {@code GlobalSearchGrid}
          * (без прив'язки до конкретного гравця — точки означають "тут нещодавно перевіряли на
-         * будь-якого ворога"). Ставиться ще при вході в GOING_TO_LAST_SEEN (легке фонове
+         * будь-кого ворога"). Ставиться ще при вході в GOING_TO_LAST_SEEN (легке фонове
          * сканування вже під час підходу), повноцінно використовується для вибору точок у
          * SEARCHING.
          */

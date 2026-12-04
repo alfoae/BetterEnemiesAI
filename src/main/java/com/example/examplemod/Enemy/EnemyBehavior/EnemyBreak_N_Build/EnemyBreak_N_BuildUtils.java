@@ -91,7 +91,7 @@ public final class EnemyBreak_N_BuildUtils {
         }
         Player player = PursuitEnemyBehavior.getTrackedPlayer(mob);
         if (player != null) {
-            PursuitEnemyBehavior.sendChatOnly(player, msg);
+
         }
     }
 

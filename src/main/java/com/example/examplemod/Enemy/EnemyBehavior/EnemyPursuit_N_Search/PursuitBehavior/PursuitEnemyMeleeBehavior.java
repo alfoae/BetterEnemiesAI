@@ -119,12 +119,7 @@ public class PursuitEnemyMeleeBehavior extends Goal {
         if (!result) {
             Player p = PursuitEnemyBehavior.getTrackedPlayer(this.mob);
             if (p != null) {
-                PursuitEnemyBehavior.debugMsg(p, "[DEBUG PursuitEnemyMeleeBehavior] canContinueToUse()=false -> STOP. "
-                        + "chasePos=" + PursuitEnemyBehavior.getChasePosition(this.mob)
-                        + " navigation.isDone()=" + this.mob.getNavigation().isDone()
-                        + " shouldYield=" + this.shouldYield()
-                        + " yieldToTerraforming=" + yieldToTerraforming
-                        + " yieldToGapJump=" + yieldToGapJump + " моб=" + this.mob.blockPosition());
+
             }
         }
         return result;
@@ -211,9 +206,7 @@ public class PursuitEnemyMeleeBehavior extends Goal {
         this.ticksUntilNextAttack = 0;
         // ТИМЧАСОВИЙ DEBUG
         Player p = PursuitEnemyBehavior.getTrackedPlayer(this.mob);
-        if (p != null) {
-            PursuitEnemyBehavior.debugMsg(p, "[DEBUG PursuitEnemyMeleeBehavior] START моб=" + this.mob.blockPosition());
-        }
+
     }
 
     @Override
@@ -226,12 +219,7 @@ public class PursuitEnemyMeleeBehavior extends Goal {
 
         Player p = PursuitEnemyBehavior.getTrackedPlayer(this.mob);
         if (p != null) {
-            PursuitEnemyBehavior.debugMsg(
-                    p,
-                    "[DEBUG PursuitEnemyMeleeBehavior] STOP моб="
-                            + this.mob.blockPosition()
-                            + " yieldToGapJump=" + yieldToGapJump
-            );
+
         }
 
         if (!yieldToGapJump) {
@@ -293,13 +281,7 @@ public class PursuitEnemyMeleeBehavior extends Goal {
         // в дистанції/кулдауні, а не у видимості.
         if (this.mob.tickCount % 5 == 0) {
             Player debugPlayer = PursuitEnemyBehavior.getTrackedPlayer(this.mob);
-            if (debugPlayer != null) {
-                PursuitEnemyBehavior.debugMsg(debugPlayer, String.format(
-                        "[DEBUG PursuitEnemyMeleeBehavior] моб=%.1f %.1f %.1f chasePos=%.1f %.1f %.1f canSee=%s ціль=%s",
-                        this.mob.getX(), this.mob.getY(), this.mob.getZ(),
-                        chasePos.x, chasePos.y, chasePos.z, canSee,
-                        target != null ? target.getName().getString() : "null"));
-            }
+
         }
 
         if (canSee) {
@@ -320,10 +302,7 @@ public class PursuitEnemyMeleeBehavior extends Goal {
             this.mob.swing(InteractionHand.MAIN_HAND);
             this.mob.doHurtTarget(target);
             // ТИМЧАСОВИЙ DEBUG
-            if (target instanceof Player p) {
-                PursuitEnemyBehavior.debugMsg(p, "[DEBUG PursuitEnemyMeleeBehavior] УДАР! dist="
-                        + String.format("%.2f", Math.sqrt(distSq)));
-            }
+
         } else if (target instanceof Player p && this.mob.tickCount % 20 == 0) {
             // ТИМЧАСОВИЙ DEBUG: canSee=true, але удару немає - ось точна причина (дистанція чи
             // кулдаун). Саме цей лог має пояснити кейс "агриться, але не бʼє" (якщо
@@ -331,9 +310,6 @@ public class PursuitEnemyMeleeBehavior extends Goal {
             // BuildPathGoal/DigThroughWallsGoal вище: вони мають вищий пріоритет і за спільними
             // прапорцями MOVE/LOOK можуть не пускати цей Goal тікати ВЗАГАЛІ, тоді цього
             // повідомлення не буде в чаті, і причина не тут, а в тому, що цей tick() не викликався).
-            PursuitEnemyBehavior.debugMsg(p, String.format(
-                    "[DEBUG PursuitEnemyMeleeBehavior] canSee=true, АЛЕ не бʼю: dist=%.2f reach=%.2f inRange=%s cooldown=%d",
-                    Math.sqrt(distSq), Math.sqrt(reachSq), inRange, this.ticksUntilNextAttack));
         }
     }
 

@@ -608,7 +608,7 @@ public final class TowerZoneData {
         for (UUID id : this.linkedPlayerIds) {
             Player p = level.getServer().getPlayerList().getPlayer(id);
             if (p != null) {
-                PursuitEnemyBehavior.debugMsg(p, msg);
+
             }
         }
 
