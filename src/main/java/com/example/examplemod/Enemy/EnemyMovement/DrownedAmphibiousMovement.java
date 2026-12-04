@@ -1,5 +1,6 @@
 package com.example.examplemod.Enemy.EnemyMovement;
 
+import com.example.examplemod.Enemy.EnemyMovement.Swimming.DrownedSwimState;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.monster.Drowned;
 
@@ -34,7 +35,8 @@ public class DrownedAmphibiousMovement {
         if (this.mob.isInWater()) {
             // ФІКС 1: У воді утопленик пливе ТІЛЬКИ коли НЕ замахується тризубцем!
             // Це дозволяє йому нормально зарядити і кинути снаряд.
-            this.mob.setSwimming(!this.mob.isUsingItem());
+            // v28: режим плавання вмикається лише коли втопленик занурився з головою, а далі утримується дотиком до води (DrownedSwimState)
+            this.mob.setSwimming(DrownedSwimState.decide(this.mob, !this.mob.isUsingItem()));
 
             // ФІКС 2: Вимикаємо наземний стрейф (.strafe) під водою, бо він ламає рух утопленика.
             // Натомість використовуємо надійне водне наближення або утримання дистанції.

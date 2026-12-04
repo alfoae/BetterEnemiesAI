@@ -4,6 +4,7 @@ import com.example.examplemod.Enemy.EnemyAttack.DrownedTridentAttack;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyBehavior;
 import com.example.examplemod.Enemy.EnemyMovement.DrownedAmphibiousMovement;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.Run_N_JumpUtils;
+import com.example.examplemod.Enemy.EnemyMovement.Swimming.DrownedSwimState;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.monster.Drowned;
@@ -90,7 +91,7 @@ public class BetterDrownedGoalAi extends Goal {
             if (this.mob.isUsingItem()) {
                 this.mob.stopUsingItem(); // не тримаємо тризуб натягнутим, поки біжимо всліпу
             }
-            this.mob.setSwimming(this.mob.isInWater());
+            this.mob.setSwimming(DrownedSwimState.decide(this.mob, true)); // v28: вхід у плавання - з головою під водою
             double sprintSpeed = Run_N_JumpUtils.getRunSpeedModifier(this.mob);
             this.mob.getNavigation().moveTo(chasePos.x, chasePos.y, chasePos.z, sprintSpeed);
             this.mob.getLookControl().setLookAt(

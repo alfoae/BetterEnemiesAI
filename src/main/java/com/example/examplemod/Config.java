@@ -74,6 +74,11 @@ public class Config {
     public static final ModConfigSpec.BooleanValue LANDING_ZONE;
     public static final ModConfigSpec.DoubleValue LANDING_ZONE_MAX_REACH;
     public static final ModConfigSpec.IntValue LANDING_CARRY_TICKS;
+    // v28: плавання наземних мобів у воді (пробіл + вихід на берег) і правило входу в режим плавання для втопленика.
+    public static final ModConfigSpec.BooleanValue SWIM_ESCAPE;
+    public static final ModConfigSpec.DoubleValue SWIM_SEARCH_RADIUS;
+    public static final ModConfigSpec.DoubleValue SWIM_EXIT_MAX_RISE;
+    public static final ModConfigSpec.BooleanValue DROWNED_SWIM_NEEDS_SUBMERSION;
     // v26: спуск ВИСТУПАМИ на стіні (LedgePlanner/LedgeDescent): стрибок виконує RNJ, блок ставить placeBlock з Break_N_Build.
     public static final ModConfigSpec.BooleanValue LEDGE_DESCENT;
     public static final ModConfigSpec.IntValue LEDGE_STAGE_BLOCKS;
@@ -389,6 +394,31 @@ public class Config {
                 .comment("Скільки тіків після приземлення зі спуску по зоні моб ще біжить уперед, поки Pursuit не поклав новий шлях: без цього він ~2-3 тіки",
                         "стояв (ціль завершується й скидає шлях). Біг припиняється, щойно попереду нема підлоги. 0 - вимкнено (як у v26).")
                 .defineInRange("landingCarryTicks", 4, 0, 10);
+
+        builder.pop();
+
+        builder.push("Swimming");
+
+        SWIM_ESCAPE = builder
+                .comment("Наземні моби з переслідуванням (зомбі тощо), що потрапили в глибоку воду, самі плавають: тримають «пробіл» (спливають, як гравець),",
+                        "обирають найближчий придатний берег у бік цілі й пливуть до нього, а ванільний стрибок з води виносить їх на уступ (до SWIM_EXIT_MAX_RISE).",
+                        "Без цього спринтуючий моб у воді не має гравітації (висить у товщі води, не торкаючись дна), не спливає і не може ні вийти, ні «ступити» на плиту.",
+                        "false - як у v27: моб лишається там, де його зупинила вода.")
+                .define("swimEscape", true);
+
+        SWIM_SEARCH_RADIUS = builder
+                .comment("На якій відстані (блоків) від себе моб у воді шукає берег.")
+                .defineInRange("swimSearchRadius", 12.0D, 3.0D, 32.0D);
+
+        SWIM_EXIT_MAX_RISE = builder
+                .comment("На скільки блоків верх берега (блок, плита) може бути вище поверхні води, щоб моб ще вибрав його для виходу. Стрибок з води (пробіл + вперед)",
+                        "піднімає ноги моба до ~0.85 бл над поверхнею; плита на рівні землі навколо басейну - це ~0.6 бл над водою.")
+                .defineInRange("swimExitMaxRise", 0.85D, 0.2D, 1.0D);
+
+        DROWNED_SWIM_NEEDS_SUBMERSION = builder
+                .comment("Втопленик входить у режим плавання (поза, хітбокс 0.6) лише коли занурився з головою, а утримується в ньому, поки хітбокс хоч торкається води.",
+                        "Так само працює плавання у гравця. false - ванільне правило: режим плавання вмикається вже від самого дотику до води (мілководдя).")
+                .define("drownedSwimNeedsSubmersion", true);
 
         builder.pop();
 

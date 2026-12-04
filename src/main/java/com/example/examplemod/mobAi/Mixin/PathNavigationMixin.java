@@ -1,6 +1,7 @@
 package com.example.examplemod.mobAi.Mixin;
 
 import com.example.examplemod.Enemy.EnemyMovement.SafeFall.DropAssist;
+import com.example.examplemod.Enemy.EnemyMovement.Swimming.ZombieSwimMovement;
 import com.example.examplemod.Enemy.EnemyMovement.TerrainShape.ShapePathAccess;
 import com.example.examplemod.Enemy.EnemyMovement.TerrainShape.ShapeProbe;
 import com.example.examplemod.debug.DebugLog;
@@ -58,6 +59,8 @@ public abstract class PathNavigationMixin {
      */
     @Inject(method = "tick", at = @At("TAIL"))
     private void betterEnemies$assistDrop(CallbackInfo ci) {
+        // v28: у глибокій воді наземний моб сам плаває («пробіл» + берег) - див. ZombieSwimMovement
+        ZombieSwimMovement.onNavigationTick(this.mob, this.path);
         DropAssist.onNavigationTick(this.mob, this.path);
     }
 
@@ -134,8 +137,8 @@ public abstract class PathNavigationMixin {
 
     @org.spongepowered.asm.mixin.Unique
     private void betterEnemies$brake(Vec3 target) {
-        if (!this.mob.onGround()) {
-            return;
+        if (!this.mob.onGround() || this.mob.isInWater()) {
+            return; // у воді «сісти на краю» не має сенсу: там керує плавання, а не гальмо
         }
         if (target.y < this.mob.getY() - 0.6) {
             return; // шлях свідомо веде вниз (падіння) — не гальмуємо

@@ -1,21 +1,67 @@
 package com.example.examplemod.mobAi.Mixin;
 
 import com.example.examplemod.BetterEnemiesAI;
+import com.example.examplemod.Config;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyBehavior;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyMeleeBehavior;
 import com.example.examplemod.mobAi.Goal.BetterDrownedGoalAi;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.DifficultyInstance;
 import net.minecraft.world.entity.ai.goal.MeleeAttackGoal;
+import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
+import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.entity.monster.Drowned;
 import net.minecraft.world.item.TridentItem;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(Drowned.class)
 public class DrownedMixin {
+
+    /**
+     * v28: чи плавав втопленик до цього виклику {@code updateSwimming} (ванільне оновлення вмикає плавання вже від дотику до води).
+     */
+    @Unique
+    private boolean examplemod$wasSwimming;
+    /**
+     * v28: його наземна навігація (ванільний {@code groundNavigation}) - щоб повернути її, коли не даємо увімкнути плавання.
+     */
+    @Unique
+    private PathNavigation examplemod$groundNavigation;
+
+    @Inject(method = "updateSwimming", at = @At("HEAD"), require = 0)
+    private void examplemod$swimBefore(CallbackInfo ci) {
+        Drowned drowned = (Drowned) (Object) this;
+        this.examplemod$wasSwimming = drowned.isSwimming();
+        if (drowned.getNavigation() instanceof GroundPathNavigation ground) {
+            this.examplemod$groundNavigation = ground;
+        }
+    }
+
+    /**
+     * v28: плавання втопленика вмикається, лише коли він занурився з головою ({@code isUnderWater}); утримується, поки хітбокс хоч торкається
+     * води (це вже робить ванільний {@code updateSwimming}). Ванілі достатньо було доторкнутись до води (мілководдя), і втопленик «плив» лежачи.
+     * Правило - {@link com.example.examplemod.Enemy.EnemyMovement.Swimming.DrownedSwimState}. {@code require = 0}: якщо метод у цій версії
+     * називається інакше, міксин просто не діє (ванільна поведінка), а не валить завантаження.
+     */
+    @Inject(method = "updateSwimming", at = @At("TAIL"), require = 0)
+    private void examplemod$swimAfter(CallbackInfo ci) {
+        Drowned drowned = (Drowned) (Object) this;
+        if (drowned.level().isClientSide() || !Config.DROWNED_SWIM_NEEDS_SUBMERSION.get()) {
+            return;
+        }
+        boolean enteredNow = drowned.isSwimming() && !this.examplemod$wasSwimming;
+        if (enteredNow && !(drowned.isUnderWater() && drowned.level().getFluidState(drowned.blockPosition()).is(FluidTags.WATER))) {
+            drowned.setSwimming(false);
+            if (this.examplemod$groundNavigation != null) {
+                ((MobAccessor) drowned).setNavigation(this.examplemod$groundNavigation);
+            }
+        }
+    }
 
     @Inject(method = "populateDefaultEquipmentSlots", at = @At("TAIL"))
     private void examplemod$replaceDrownedTridentGoal(RandomSource random, DifficultyInstance difficulty, CallbackInfo ci) {
