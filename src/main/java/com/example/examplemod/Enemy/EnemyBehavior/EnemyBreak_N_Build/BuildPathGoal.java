@@ -267,6 +267,7 @@ public class BuildPathGoal extends Goal {
         // getJumpControl().jump() посеред польоту нічого не змінює).
         if (this.mob.onGround()) {
             EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] climb: стрибок з " + feet); // DEBUG
+            com.example.examplemod.debug.HopAudit.noteJumpRequest(this.mob, "BuildPathGoal.climb");
             this.mob.getJumpControl().jump();
         }
     }

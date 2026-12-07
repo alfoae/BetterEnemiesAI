@@ -316,6 +316,29 @@ public final class GapJumpUtils {
         }
     }
 
+    /**
+     * v30: скільки клітинок рівної опори позаду краю {@code edge} (у напрямку, зворотному до стрибка на {@code landing}) - розбіг, який
+     * реально є в моба. ТОЙ САМИЙ підрахунок ({@link GapJumpPhysics#runUpCellsBehind}) і ТОЙ САМИЙ запит «можна стояти»
+     * ({@link ShapeWalk#candidates}), що й у графі шляхів ({@code GapJumpNodeEvaluator#willWalkOff}), тож виконавець вирішує «збіг чи
+     * стрибок» так само, як і граф, що планував це ребро. {@code -1} - виміряти не вдалось (геометрія недоступна).
+     */
+    static int runUpCellsForSegment(Mob mob, BlockPos edge, Vec3 landing) {
+        try {
+            LevelReader level = mob.level();
+            ShapeProbe.CachedSource src = new ShapeProbe.CachedSource(level, state -> false);
+            float width = mob.getBbWidth();
+            BodyDims dims = new BodyDims(width, mob.getBbHeight(), Math.max(0.5, mob.maxUpStep()), 1.0,
+                    Math.max(1, mob.getMaxFallDistance()));
+            int nw = Mth.floor(width + 1.0F);
+            int dx = Mth.floor(landing.x) - edge.getX();
+            int dz = Mth.floor(landing.z) - edge.getZ();
+            return GapJumpPhysics.runUpCellsBehind((x, y, z) -> !ShapeWalk.candidates(src, x, y, z, nw, dims).isEmpty(),
+                    edge.getX(), edge.getY(), edge.getZ(), dx, dz);
+        } catch (RuntimeException e) {
+            return -1;
+        }
+    }
+
     /** Рядок для логу: блок під краєм, його коефіцієнти й дальність в УСІ треті боки (рівно/вгору/вниз).
      * Раніше показував лише рівну дальність, навіть коли сам стрибок був похилий - через це в лозі
      * "макс. розрив звідси=3" виглядало так, ніби 4-блоковий розрив вгору мав спрацювати, хоча реальна

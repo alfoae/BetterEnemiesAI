@@ -947,6 +947,7 @@ public final class EnemyBreak_N_BuildUtils {
         // Без спринту: ванільний стрибок у спринті додає поштовх УПЕРЕД, а мобу треба підстрибнути на місці (він може стояти
         // на краю меду - не зістрибнути з нього).
         mob.setSprinting(false);
+        com.example.examplemod.debug.HopAudit.noteJumpRequest(mob, "EnemyBreak_N_BuildUtils.hopToPlace");
         mob.getJumpControl().jump();
         buildLog(mob, head + "ВІДКЛАДЕНО: хітбокс моба перетинає клітинку - підстрибую (спроба " + pending.jumps + "), поставлю в польоті");
     }

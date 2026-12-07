@@ -4,8 +4,8 @@ import com.example.examplemod.BetterEnemiesAI;
 import com.example.examplemod.Config;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyBehavior;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyMeleeBehavior;
+import com.example.examplemod.Enemy.EnemyMovement.Swimming.DrownedSwimState;
 import com.example.examplemod.mobAi.Goal.BetterDrownedGoalAi;
-import net.minecraft.tags.FluidTags;
 import net.minecraft.util.RandomSource;
 import net.minecraft.world.DifficultyInstance;
 import net.minecraft.world.entity.ai.goal.MeleeAttackGoal;
@@ -23,11 +23,6 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class DrownedMixin {
 
     /**
-     * v28: чи плавав втопленик до цього виклику {@code updateSwimming} (ванільне оновлення вмикає плавання вже від дотику до води).
-     */
-    @Unique
-    private boolean examplemod$wasSwimming;
-    /**
      * v28: його наземна навігація (ванільний {@code groundNavigation}) - щоб повернути її, коли не даємо увімкнути плавання.
      */
     @Unique
@@ -36,17 +31,18 @@ public class DrownedMixin {
     @Inject(method = "updateSwimming", at = @At("HEAD"), require = 0)
     private void examplemod$swimBefore(CallbackInfo ci) {
         Drowned drowned = (Drowned) (Object) this;
-        this.examplemod$wasSwimming = drowned.isSwimming();
         if (drowned.getNavigation() instanceof GroundPathNavigation ground) {
             this.examplemod$groundNavigation = ground;
         }
     }
 
     /**
-     * v28: плавання втопленика вмикається, лише коли він занурився з головою ({@code isUnderWater}); утримується, поки хітбокс хоч торкається
-     * води (це вже робить ванільний {@code updateSwimming}). Ванілі достатньо було доторкнутись до води (мілководдя), і втопленик «плив» лежачи.
-     * Правило - {@link com.example.examplemod.Enemy.EnemyMovement.Swimming.DrownedSwimState}. {@code require = 0}: якщо метод у цій версії
-     * називається інакше, міксин просто не діє (ванільна поведінка), а не валить завантаження.
+     * v29: режим плавання втопленика (поза, хітбокс 0.6) є ЛИШЕ коли хітбокс повністю у воді - і для входу, і для утримання. Ванілі достатньо
+     * було доторкнутись до води (мілководдя), і втопленик «плив» лежачи; до v29 утримання теж вимагало лише дотику до води.
+     * Ванільний {@code updateSwimming} спершу вирішує за своїм правилом, а тут (TAIL) це рішення скасовується, якщо хітбокс не повністю у воді:
+     * режим вимикається і повертається наземна навігація (ванільний {@code updateSwimming} разом із плаванням міняє навігатор на водний).
+     * Правило - {@link DrownedSwimState}. {@code require = 0}: якщо метод у цій версії називається інакше, міксин просто не діє (ванільна
+     * поведінка), а не валить завантаження.
      */
     @Inject(method = "updateSwimming", at = @At("TAIL"), require = 0)
     private void examplemod$swimAfter(CallbackInfo ci) {
@@ -54,12 +50,12 @@ public class DrownedMixin {
         if (drowned.level().isClientSide() || !Config.DROWNED_SWIM_NEEDS_SUBMERSION.get()) {
             return;
         }
-        boolean enteredNow = drowned.isSwimming() && !this.examplemod$wasSwimming;
-        if (enteredNow && !(drowned.isUnderWater() && drowned.level().getFluidState(drowned.blockPosition()).is(FluidTags.WATER))) {
-            drowned.setSwimming(false);
-            if (this.examplemod$groundNavigation != null) {
-                ((MobAccessor) drowned).setNavigation(this.examplemod$groundNavigation);
-            }
+        if (!drowned.isSwimming() || DrownedSwimState.hitboxFullyInWater(drowned)) {
+            return; // не плаває, або хітбокс повністю у воді - режим плавання дозволений
+        }
+        drowned.setSwimming(false);
+        if (this.examplemod$groundNavigation != null) {
+            ((MobAccessor) drowned).setNavigation(this.examplemod$groundNavigation);
         }
     }
 

@@ -153,15 +153,28 @@ public class GapJumpAssistGoal extends Goal {
     private static final double RESCUE_MAX_EXTRA_BLOCKS = 2.0;
 
     /**
-     * Чи вмикати рятувальний стрибок ({@link #tryRescueJump}) - єдине місце, де ціль у v15 разово виставляє швидкість.
-     * {@code false} - суворо природно: моб, що зійшов з краю без стрибка (запізніле керування), просто падає.
+     * Чи вмикати рятувальний стрибок ({@link #tryRescueJump}) - єдине місце, де ціль разово виставляє швидкість (вертикальну теж).
+     * <p>
+     * v29: {@code false}. Рятувальний стрибок - це стрибок У ПОВІТРІ: моб уже зійшов з краю (просів на 0.08-0.3 бл) і лише тоді отримував
+     * вертикальний імпульс 0.42 та розрахункову горизонтальну швидкість. Гравець так не може (стрибок можливий лише з опори), а на екрані це
+     * виглядало як «мікро-стрибок» перед падінням: ні повний стрибок з землі, ні його відсутність. Тепер моб, що зійшов з краю до старту цілі
+     * (запізніле керування), просто падає/збігає (для спуску збігом повітряне керування все одно вмикається - див. tick()).
+     * {@code true} повертає стару поведінку.
      */
-    private static final boolean RESCUE_ENABLED = true;
+    private static final boolean RESCUE_ENABLED = false;
 
     private final Mob mob;
     private GapJumpUtils.GapJump jump;
     private boolean hasBeenAirborne;
+    /**
+     * УВАГА: це НЕ «стрибнув». Означає лише «політ сегмента розпочато» (для збігу з краю без стрибка це так само вмикає повітряне
+     * керування). Чи подавалась команда стрибка - див. {@link #jumpCommandIssued}.
+     */
     private boolean jumpFired;
+    /**
+     * v29: чи ЦЕЙ сегмент реально подав команду стрибка ({@code getJumpControl().jump()}). У безстрибковому сегменті завжди false.
+     */
+    private boolean jumpCommandIssued;
     private boolean done;
     private int chargeTicks;
     /**
@@ -201,6 +214,11 @@ public class GapJumpAssistGoal extends Goal {
     private double segDeltaY;
     /** Чи вистачає моби просто збігти з краю (без стрибка): тоді {@code jumpControl.jump()} не викликається. */
     private boolean segNoJump;
+    /**
+     * v30 (діагностика): розбіг позаду краю в клітинках, яким виконавець вирішував «збіг чи стрибок» ({@code -2} - не рахувався: збіг
+     * не долітає навіть на усталеній швидкості, тож це стрибок без звернення до світу; {@code -1} - виміряти не вдалось).
+     */
+    private int segRunUpCells = -2;
     /** Остання уставка швидкості розбігу (для діагностики). */
     private double lastSetpoint;
     /** Чи тримаємо спринт на розбігу (поштовх +0.2 при відриві); для коротких стрибків відпускаємо - див. chooseRunPlan. */
@@ -255,7 +273,8 @@ public class GapJumpAssistGoal extends Goal {
                 + " approach=" + (this.jump.approach() != null))
                 + " done=" + this.done + " approachActive=" + this.approachActive
                 + " approachTicks=" + this.approachTicks + " chargeTicks=" + this.chargeTicks
-                + " airborne=" + this.hasBeenAirborne + " jumpFired=" + this.jumpFired
+                + " airborne=" + this.hasBeenAirborne + " політ_розпочато(jumpFired)=" + this.jumpFired
+                + " КОМАНДА_СТРИБКА_подана=" + this.jumpCommandIssued
                 + " chain=" + this.chainCount + " setpoint=" + String.format("%.3f", this.lastSetpoint)
                 + " sprint=" + this.runBoost + " noJump=" + this.segNoJump
                 + " ledge=" + (this.ledgeRun == null ? "нема" : this.ledgeRun.debug())
@@ -466,6 +485,7 @@ public class GapJumpAssistGoal extends Goal {
     private void beginStepCommon(boolean chained) {
         this.hasBeenAirborne = false;
         this.jumpFired = false;
+        this.jumpCommandIssued = false;
         this.chargeTicks = 0;
         this.debugRunupPrinted = false;
         this.launchPredictedError = Double.NaN;
@@ -515,6 +535,13 @@ public class GapJumpAssistGoal extends Goal {
                         + " | макс. дальність польоту (повна швидкість, як гравець)="
                         + String.format("%.2f", GapJumpPhysics.maxReach(GapJumpUtils.runSpeedSetpoint(this.mob), this.takeoff, this.segDeltaY, true))
                         + " бл | без стрибка=" + this.segNoJump
+                        + "\nРішення «збіг чи стрибок» (те саме правило, що й у графі): "
+                        + (this.segNoJump ? "ЗБІГ без стрибка" : "ПОВНИЙ СТРИБОК")
+                        + " | розбіг позаду краю="
+                        + (this.segRunUpCells == -2 ? "не рахувався (збіг не долітає й на усталеній швидкості)"
+                        : this.segRunUpCells < 0 ? "виміряти не вдалось"
+                        : this.segRunUpCells + " кл + " + GapJumpPhysics.WALK_OFF_LEAVE_RUN + " бл")
+                        + " | Δy=" + String.format("%+.3f", this.segDeltaY)
                         + "\n================================"
         );
         // v21 (дебаг [FALL]): якщо це СПУСК - звідки, куди, скільки блоків падіння, який блок унизу й яка шкода (прогноз)
@@ -551,8 +578,17 @@ public class GapJumpAssistGoal extends Goal {
         double dirX = axisLength > 1.0E-6 ? dx / axisLength : 0.0;
         double dirZ = axisLength > 1.0E-6 ? dz / axisLength : 0.0;
         double flight = Math.max(0.0, axisLength - this.jump.front(dirX, dirZ));
-        this.segNoJump = GapJumpPhysics.reachableWithoutJump(
-                this.takeoff, GapJumpUtils.runSpeedSetpoint(this.mob), this.segDeltaY, flight);
+        // v30: збіг без стрибка - лише якщо долітає і на усталеній швидкості, і з розбігом, який РЕАЛЬНО є позаду краю (стовп 1x1 дає лише
+        // ~0.2 бл/тік). Те саме правило й той самий підрахунок розбігу, що й у графі (GapJumpNodeEvaluator#willWalkOff): раніше граф рахував
+        // це ребро стрибком, а виконавець збігав без стрибка й долітав лише повітряним керуванням - ні стрибок, ні збіг. Тепер: або збіг, або повний стрибок.
+        final BlockPos segEdge = this.jump.edge();
+        final Vec3 segLanding = this.jump.landing();
+        this.segRunUpCells = -2;
+        this.segNoJump = GapJumpPhysics.walkOffReachable(this.takeoff, GapJumpUtils.runSpeedSetpoint(this.mob), this.segDeltaY, flight,
+                () -> {
+                    this.segRunUpCells = GapJumpUtils.runUpCellsForSegment(this.mob, segEdge, segLanding);
+                    return this.segRunUpCells;
+                });
         if (this.ledgeRun != null) {
             this.segNoJump = true; // v26: крок виступів - лише збіг: стрибок додав би апекс 1.25 бл до падіння (а ступінь = безпечна висота)
         }
@@ -1101,6 +1137,8 @@ public class GapJumpAssistGoal extends Goal {
         // так само вмикає повітряне керування на наступних тіках (див. tick()).
         this.jumpFired = true;
         if (!this.segNoJump) {
+            this.jumpCommandIssued = true;
+            com.example.examplemod.debug.HopAudit.noteJumpRequest(this.mob, "GapJumpAssistGoal.launch");
             this.mob.getJumpControl().jump();
         }
     }

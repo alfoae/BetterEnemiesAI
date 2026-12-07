@@ -260,6 +260,12 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
     private FallDebug.SearchStats fallStats;
     /** v22: ванільні ребра спуску в цьому пошуку рахуються з урахуванням шкоди (див. {@link #applyDropCosts}). */
     private boolean dropAware;
+    /**
+     * v29: моб НЕ переслідує (блукає) - ребро, після якого він отримав би шкоду від падіння, не будується взагалі ({@link #landingAllowed},
+     * {@link #applyDropCosts}), а глибина стрибків обмежена безпечною. У переслідувача шкода лише дорожчає у вартості шляху (смертельну відсікають).
+     * Без цього блукаючий зомбі зі стовпа на 5 блоків «знаходив» шлях униз (шкода 2 HP коштувала лише 12 очок), сходив і гинув/калічився.
+     */
+    private boolean noDamageMode;
     // v23: м'які приземлення (вода/сіно/драбини/ліжко...) як цілі RNJ; спуски на сусідню клітинку через RNJ (DropNode)
     private boolean dropViaRnj;
     private boolean softEnabled;
@@ -316,10 +322,7 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
     private float ledgeStageCost;
     private float ledgeBreakCost;
     private float ledgeMinDamage;
-    /**
-     * v25: скільки блоків від центру блока-краю до повного сходу хітбокса з опори (розбіг збігу з нуля).
-     */
-    private static final double WALK_OFF_LEAVE_RUN = 0.8;
+    // v30: WALK_OFF_LEAVE_RUN (розбіг збігу з нуля) тепер у GapJumpPhysics - спільне для графа й виконавця.
     /**
      * v24: скільки клітинок рівної опори позаду краю рахуємо як розбіг (більше вже не дає швидкості).
      */
@@ -737,6 +740,9 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
                 this.lethalRemoved++;
                 continue; // з такої висоти на таке приземлення моб не виживе - ребра нема
             }
+            if (this.noDamageMode && (damage > 0.0F || drop > safeWalk)) {
+                continue; // v29: блукаючий моб сходить лише з безпечної висоти (як у ванілі); шкідливі й «навмисні» глибокі спуски - ні
+            }
             boolean viaRnj = drop > safeWalk && this.dropViaRnj;
             if (damage <= 0.0F && !viaRnj) {
                 nodes[kept++] = n;
@@ -830,15 +836,6 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
         return copy;
     }
 
-    private static int gcd(int a, int b) {
-        while (b != 0) {
-            int t = a % b;
-            a = b;
-            b = t;
-        }
-        return a;
-    }
-
     @Override
     public void prepare(PathNavigationRegion level, Mob mob) {
         super.prepare(level, mob);
@@ -871,6 +868,12 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
             }
         }
         this.dropAware = this.fallProfile != null && Config.DROP_DAMAGE_AWARE.get();
+        // v29: блукаючий моб (немає цілі переслідування) шкоди від падіння не планує: нижній предел - безпечна висота, а ребра зі шкодою не будуються
+        this.noDamageMode = mob != null && this.fallProfile != null && Config.WANDER_NO_FALL_DAMAGE.get()
+                && PursuitEnemyBehavior.getChasePosition(mob) == null;
+        if (this.noDamageMode) {
+            this.dynamicDownLimit = GapJumpPhysics.JUMP_DOWN_LIMIT_BLOCKS;
+        }
         // v23: налаштування м'яких приземлень цього пошуку
         this.dropViaRnj = Config.DROP_VIA_RNJ.get();
         this.softEnabled = false;
@@ -929,6 +932,12 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
             }
         }
         this.fallStats = null;
+        if (this.noDamageMode && DebugLog.on(DebugLog.Cat.FALL)) {
+            DebugLog.logThrottled(DebugLog.Cat.FALL, mob, "wander-nodmg-" + mob.getId(), 2000L,
+                    () -> "[БЛУКАННЯ] моб не переслідує -> шлях БЕЗ шкоди від падіння: нижній предел стрибків=-"
+                            + GapJumpPhysics.JUMP_DOWN_LIMIT_BLOCKS + ", ребра зі шкодою не будуються, глибокі спуски/м'які приземлення вимкнено"
+                            + " (wanderNoFallDamage=true)");
+        }
         if (DebugLog.on(DebugLog.Cat.FALL) && FallDebug.relevant(mob)) {
             if (this.fallProfile != null) {
                 FallDebug.logProfile(mob, this.fallProfile, dbgCap, dbgApex, dbgSurvivable, this.dynamicDownLimit, this.fallCostPerHp);
@@ -1620,23 +1629,8 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
      * v25: скільки клітинок рівної опори позаду краю у напрямку, ЗВОРОТНОМУ до {@code (dx, dz)} (до {@link #SOFT_RUNUP_MAX_CELLS}).
      */
     private int runUpCellsFor(BlockPos origin, int dx, int dz) {
-        int g = gcd(Math.abs(dx), Math.abs(dz));
-        if (g == 0) {
-            return 0;
-        }
-        int sx = dx / g;
-        int sz = dz / g;
-        int m = Math.max(Math.abs(sx), Math.abs(sz));
-        int cells = 0;
-        for (int j = 1; j <= SOFT_RUNUP_MAX_CELLS; j++) {
-            int bx = -Math.round((float) (j * sx) / m);
-            int bz = -Math.round((float) (j * sz) / m);
-            if (!hasFloorAt(origin, bx, bz, 0)) {
-                break;
-            }
-            cells = j;
-        }
-        return cells;
+        // v30: підрахунок спільний із виконавцем (GapJumpPhysics.runUpCellsBehind)
+        return GapJumpPhysics.runUpCellsBehind(this::isStandableCell, origin.getX(), origin.getY(), origin.getZ(), dx, dz);
     }
 
     /**
@@ -1658,10 +1652,8 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
         if (dist > 1.0E-6) {
             double setpoint = GapJumpUtils.runSpeedSetpoint(this.mob);
             double flight = Math.max(0.0, dist - GapJumpPhysics.frontBorder(dx / dist, dz / dist));
-            if (GapJumpPhysics.reachableWithoutJump(takeoff, setpoint, dy, flight)) {
-                ok = GapJumpPhysics.reachableWithoutJumpFromRunUp(takeoff, setpoint, dy, flight,
-                        runUpCellsFor(origin, dx, dz) + WALK_OFF_LEAVE_RUN);
-            }
+            // v30: те саме правило, що й у виконавці (GapJumpPhysics.walkOffReachable)
+            ok = GapJumpPhysics.walkOffReachable(takeoff, setpoint, dy, flight, () -> runUpCellsFor(origin, dx, dz));
         }
         this.walkOffCacheOrigin = origin;
         this.walkOffCacheKey = key;
@@ -1802,7 +1794,11 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
         if (profile == null || dy >= 0) {
             return true;
         }
-        return FallMath.survives(profile, fallDamageOf(origin, dx, dz, dy));
+        float damage = fallDamageOf(origin, dx, dz, dy);
+        if (this.noDamageMode && damage > 0.0F) {
+            return false; // v29: блукаючий моб шкоди від падіння не планує (wanderNoFallDamage)
+        }
+        return FallMath.survives(profile, damage);
     }
 
     private Node jumpNode(BlockPos origin, int dx, int dz, int dy, boolean skip) {

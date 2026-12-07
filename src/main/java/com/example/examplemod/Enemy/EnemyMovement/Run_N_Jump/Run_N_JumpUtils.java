@@ -34,7 +34,9 @@ public final class Run_N_JumpUtils {
      * {@code DigThroughWallsGoal}, {@code PursuitEnemyMeleeBehavior}).
      */
     public static void applyDefaultRun(Mob mob) {
-        mob.setSprinting(PursuitEnemyBehavior.isMemoryChasing(mob));
+        // v29: у воді моб не спринтує (як у ванілі): спринт у воді прибирає гравітацію й дає опір 0.9 замість 0.8 - моб висів у товщі води
+        // й міг «плисти» лежачи, як гравець (режим плавання лише в втопленика). Див. VanillaSwimRules.
+        mob.setSprinting(PursuitEnemyBehavior.isMemoryChasing(mob) && !mob.isInWater());
     }
 
     /**

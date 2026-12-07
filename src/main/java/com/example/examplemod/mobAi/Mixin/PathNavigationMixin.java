@@ -1,10 +1,11 @@
 package com.example.examplemod.mobAi.Mixin;
 
 import com.example.examplemod.Enemy.EnemyMovement.SafeFall.DropAssist;
-import com.example.examplemod.Enemy.EnemyMovement.Swimming.ZombieSwimMovement;
+import com.example.examplemod.Enemy.EnemyMovement.Swimming.VanillaSwimRules;
 import com.example.examplemod.Enemy.EnemyMovement.TerrainShape.ShapePathAccess;
 import com.example.examplemod.Enemy.EnemyMovement.TerrainShape.ShapeProbe;
 import com.example.examplemod.debug.DebugLog;
+import com.example.examplemod.debug.HopAudit;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.ai.navigation.PathNavigation;
 import net.minecraft.world.level.pathfinder.Path;
@@ -59,9 +60,10 @@ public abstract class PathNavigationMixin {
      */
     @Inject(method = "tick", at = @At("TAIL"))
     private void betterEnemies$assistDrop(CallbackInfo ci) {
-        // v28: у глибокій воді наземний моб сам плаває («пробіл» + берег) - див. ZombieSwimMovement
-        ZombieSwimMovement.onNavigationTick(this.mob, this.path);
+        // v29: у воді наземні моби (крім втопленика) поводяться ванільно: без спринту й без режиму плавання - див. VanillaSwimRules
+        VanillaSwimRules.onNavigationTick(this.mob);
         DropAssist.onNavigationTick(this.mob, this.path);
+        HopAudit.onTick(this.mob); // v29 (дебаг JUMP): хто дав мобу підскок/імпульс - див. HopAudit
     }
 
     @Inject(method = "followThePath", at = @At("HEAD"), cancellable = true)

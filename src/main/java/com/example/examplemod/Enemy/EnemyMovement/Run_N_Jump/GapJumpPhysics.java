@@ -937,6 +937,81 @@ public final class GapJumpPhysics {
     }
 
     /**
+     * v30: скільки блоків від центру краю до повного сходу хітбокса з опори (розбіг збігу з нуля): додається до цілих клітинок
+     * рівної опори позаду краю.
+     */
+    static final double WALK_OFF_LEAVE_RUN = 0.8;
+
+    /**
+     * v30: скільки клітинок рівної опори позаду краю рахуємо як розбіг (далі швидкість уже не росте).
+     */
+    static final int RUN_UP_MAX_CELLS = 5;
+
+    private static int gcd(int a, int b) {
+        while (b != 0) {
+            int t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
+    }
+
+    /**
+     * v30: скільки клітинок рівної опори є ПОЗАДУ краю {@code (ox, oy, oz)} у напрямку, ЗВОРОТНОМУ до зсуву {@code (dx, dz)} на
+     * клітинку приземлення (до {@link #RUN_UP_MAX_CELLS}). ОДИН підрахунок і для графа ({@code GapJumpNodeEvaluator}), і для виконавця
+     * ({@code GapJumpAssistGoal}) - щоб вони не розходились у питанні «збіг чи стрибок».
+     */
+    static int runUpCellsBehind(CellTest standable, int ox, int oy, int oz, int dx, int dz) {
+        int g = gcd(Math.abs(dx), Math.abs(dz));
+        if (g == 0) {
+            return 0;
+        }
+        int sx = dx / g;
+        int sz = dz / g;
+        int m = Math.max(Math.abs(sx), Math.abs(sz));
+        int cells = 0;
+        for (int j = 1; j <= RUN_UP_MAX_CELLS; j++) {
+            int bx = -Math.round((float) (j * sx) / m);
+            int bz = -Math.round((float) (j * sz) / m);
+            if (!standable.standable(ox + bx, oy, oz + bz)) {
+                break;
+            }
+            cells = j;
+        }
+        return cells;
+    }
+
+    /**
+     * v30: ЄДИНЕ правило «збіг без стрибка чи повний стрибок» - стрибок або є, або його нема, проміжного нема (як і в гравця).
+     * Моб збігає з краю без стрибка, лише якщо він ДОЛІТАЄ і на усталеній повній швидкості ({@link #reachableWithoutJump}), і з розбігом,
+     * який реально є позаду краю ({@link #reachableWithoutJumpFromRunUp}: з блока 1x1 - стовпа, сходинки - лише ~0.2 бл/тік).
+     * Інакше - повний стрибок (ванільний {@code jumpFromGround}). Це рішення приймають однаково й граф шляхів (від нього залежать
+     * вартість і шкода ребра: збіг падає на різницю рівнів, стрибок - ще й на апекс 1.25 бл), і виконавець, тож план і виконання збігаються.
+     *
+     * @param runUpCells скільки клітинок опори позаду краю ({@link #runUpCellsBehind}); викликається ЛИШЕ коли усталена дальність
+     *                   достатня (запит до світу дорогий); від'ємне значення = розбіг виміряти не вдалось (лишаємось на усталеній швидкості)
+     */
+    static boolean walkOffReachable(Takeoff t, double setpointMax, double deltaY, double flight,
+                                    java.util.function.IntSupplier runUpCells) {
+        if (!reachableWithoutJump(t, setpointMax, deltaY, flight)) {
+            return false;
+        }
+        int cells = runUpCells.getAsInt();
+        if (cells < 0) {
+            return true;
+        }
+        return reachableWithoutJumpFromRunUp(t, setpointMax, deltaY, flight, cells + WALK_OFF_LEAVE_RUN);
+    }
+
+    /**
+     * Запит «чи може моб стояти в клітинці {@code (x, y, z)}» - для підрахунку розбігу ({@link #runUpCellsBehind}).
+     */
+    @FunctionalInterface
+    interface CellTest {
+        boolean standable(int x, int y, int z);
+    }
+
+    /**
      * Геометрія стрибка вздовж його осі (початок відліку - точка відриву, тобто центр блока-краю або точка стояння
      * на нестандартній опорі).
      *

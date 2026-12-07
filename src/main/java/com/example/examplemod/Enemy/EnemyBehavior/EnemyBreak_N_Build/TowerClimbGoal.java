@@ -351,6 +351,7 @@ public class TowerClimbGoal extends Goal {
         }
 
         if (this.mob.onGround()) {
+            com.example.examplemod.debug.HopAudit.noteJumpRequest(this.mob, "TowerClimbGoal.jump");
             this.mob.getJumpControl().jump();
         }
         // Досягли гравця - canContinueToUse() сам поверне false (isPathBlocked стане false).
@@ -571,6 +572,7 @@ public class TowerClimbGoal extends Goal {
         // Стіну наступного шару наперед (у польоті) НЕ добудовуємо, якщо вже з нього можна допригнути до гравця - див. tickJumpCheck.
         this.preExtendBlocked = Config.TOWER_JUMP_FIRST.get() && jumpPlausibleFrom(feet.getY() + 1);
         this.jumpIssuedTick = now;
+        com.example.examplemod.debug.HopAudit.noteJumpRequest(this.mob, "TowerClimbGoal.towerJump");
         this.mob.getJumpControl().jump();
     }
 
