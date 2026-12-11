@@ -98,6 +98,11 @@ public class Config {
     public static final ModConfigSpec.BooleanValue DEBUG_FLOOR_MIXIN;
     public static final ModConfigSpec.BooleanValue DEBUG_VERBOSE_JUMP;
     public static final ModConfigSpec.IntValue DEBUG_MAX_FILE_MB;
+    // v30: дебаг Break_N_Build (будівництво/копання/вежа/пріоритети цілей) - у ТОМУ САМОМУ файлі, що й паркур.
+    public static final ModConfigSpec.BooleanValue DEBUG_BUILD;
+    public static final ModConfigSpec.BooleanValue DEBUG_BUILD_TICK;
+    public static final ModConfigSpec.BooleanValue DEBUG_BUILD_MAPS;
+    public static final ModConfigSpec.IntValue DEBUG_BUILD_TRACE_MOBS;
 
     static {
         ModConfigSpec.Builder builder = new ModConfigSpec.Builder();
@@ -498,6 +503,27 @@ public class Config {
         DEBUG_MAX_FILE_MB = builder
                 .comment("Максимальний розмір файлу дебаг-логу (МБ). При перевищенні файл стає .prev.log, пишеться новий.")
                 .defineInRange("debugMaxFileMb", 16, 1, 512);
+
+        DEBUG_BUILD = builder
+                .comment("Дебаг будівництва/копання/вежі й ПРІОРИТЕТІВ цілей (категорії GOALS, PURSUIT, TOWER, ZONE, DIG, PLACE, TEMP,",
+                        "HAZARD, CLUTCH, BUILD). Пише в ТОЙ САМИЙ файл, що й паркур, кожен рядок має gt= (ігровий час світу).",
+                        "Працює лише коли ввімкнено і debugEnabled.")
+                .define("debugBuild", true);
+
+        DEBUG_BUILD_TICK = builder
+                .comment("Покадрові рядки BUILD_TICK («чорна скринька» будівництва): позиція, швидкість, працюючі цілі, таймери, раз на",
+                        "секунду - повний зріз (вердикти, трекери, кеш шляху, темп). Лише для мобів у фокусі (див. debugBuildTraceMobs)",
+                        "і лише поки моб «цікавий» (цілі працюють або шлях заблокований). Найбільше місця у файлі займає саме це.")
+                .define("debugBuildTick", true);
+
+        DEBUG_BUILD_MAPS = builder
+                .comment("ASCII-карти зони гравця (площа, буфер, кільце заборони старту, моб, колонка стовпа) у ключові моменти вежі.")
+                .define("debugBuildMaps", true);
+
+        DEBUG_BUILD_TRACE_MOBS = builder
+                .comment("Скільки мобів одночасно трасуються ПОКАДРОВО (BUILD_TICK). Решта мобів пишуть лише події (перемикання цілей,",
+                        "постановка блоків тощо). Для орди залиш мале число, щоб файл не розростався.")
+                .defineInRange("debugBuildTraceMobs", 4, 1, 64);
 
         builder.pop();
 

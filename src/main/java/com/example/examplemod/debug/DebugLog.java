@@ -55,6 +55,12 @@ public final class DebugLog {
     private static final AtomicLong WRITTEN = new AtomicLong();
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
     private static final int MAX_LINES_PER_SECOND = 250;
+    /**
+     * v30: легенда формату, що пишеться на початку кожного файла (і після ротації).
+     */
+    private static final String LOG_LEGEND =
+            "==== формат: ЧАС [КАТЕГОРІЯ] моб#id t=<tickCount моба> gt=<ігровий час світу> | текст. ОДИН файл для паркуру й будівництва - зіставляй за gt ====\n"
+                    + "==== паркур: JUMP FALL PATH NAV GRAPH FLOOR | будівництво: GOALS (перемикання цілей/пріоритети) PURSUIT TOWER ZONE DIG PLACE TEMP HAZARD CLUTCH BUILD BUILD_TICK (покадровий) ====\n";
     private static final Map<String, Long> THROTTLE = new ConcurrentHashMap<>();
     private static final LongAdder FLOOR_CALLS = new LongAdder();
     private static final LongAdder FLOOR_NO_SUPPORT = new LongAdder();
@@ -69,6 +75,15 @@ public final class DebugLog {
     private static volatile boolean enabled = true;
     private static volatile boolean watchdog = true;
     private static volatile boolean floorMixin = false;
+    // v30: ТРИ окремі вікна частоти. Раніше був один спільний ліміт 250 рядків/с на все - детальний лог будівництва
+    // витіснив би рядки паркуру (і навпаки). Тепер: паркур/решта, події будівництва, покадрові рядки будівництва.
+    private static final RateWindow RATE_LEGACY = new RateWindow(MAX_LINES_PER_SECOND);
+    private static final RateWindow RATE_BUILD = new RateWindow(900);
+    private static final RateWindow RATE_BUILD_TICK = new RateWindow(300);
+    // v30 (Break_N_Build): окрема група дебагу будівництва/копання/вежі/пріоритетів цілей. Пише в ТОЙ САМИЙ файл, що й
+    // паркур, тож обидві підсистеми лежать в одному часовому ряді (кожен рядок моба несе t= і gt=).
+    private static volatile boolean buildDebug = true;
+    private static volatile boolean buildTick = true;
 
     // ------------------------------------------------------------------------------------------
     // Запис у файл (окремий потік)
@@ -86,9 +101,12 @@ public final class DebugLog {
      * Виставляється хуком вимкнення JVM: писальний потік дописує залишок черги й виходить (без interrupt - він ламає NIO-канали).
      */
     private static volatile boolean shutdown = false;
-    private static long windowStartMs = 0L;
-    private static int windowCount = 0;
-    private static int suppressedInWindow = 0;
+    private static volatile boolean buildMaps = true;
+    private static volatile int traceMobs = 4;
+    /**
+     * Скільки разів файл ротувався за сесію (щоб після ротації знову записати конфіг на початку нового файла).
+     */
+    private static volatile int rotations = 0;
     private static volatile long floorLastSummaryMs = 0L;
 
     private static void refreshIfNeeded() {
@@ -105,6 +123,10 @@ public final class DebugLog {
             watchdog = Config.DEBUG_WATCHDOG.get();
             floorMixin = Config.DEBUG_FLOOR_MIXIN.get();
             verboseJump = Config.DEBUG_VERBOSE_JUMP.get();
+            buildDebug = Config.DEBUG_BUILD.get();
+            buildTick = Config.DEBUG_BUILD_TICK.get();
+            buildMaps = Config.DEBUG_BUILD_MAPS.get();
+            traceMobs = Config.DEBUG_BUILD_TRACE_MOBS.get();
             maxBytes = Config.DEBUG_MAX_FILE_MB.get() * 1024L * 1024L;
         } catch (RuntimeException configNotLoadedYet) {
             // конфіг ще не завантажений (ранній виклик) - лишаються значення за замовчуванням
@@ -123,6 +145,8 @@ public final class DebugLog {
             case FLOOR -> floorMixin;
             case JUMP_TICK -> verboseJump;
             case WATCHDOG -> watchdog;
+            case BUILD_TICK -> buildDebug && buildTick;
+            case BUILD, GOALS, PURSUIT, TOWER, ZONE, DIG, PLACE, TEMP, HAZARD, CLUTCH -> buildDebug;
             default -> true;
         };
     }
@@ -149,6 +173,50 @@ public final class DebugLog {
     public static void setVerboseJump(boolean value) {
         overriddenByCommand = true;
         verboseJump = value;
+    }
+
+    /**
+     * v30: вимикач усієї групи Break_N_Build (GOALS/PURSUIT/BUILD/TOWER/ZONE/DIG/PLACE/TEMP/HAZARD/CLUTCH).
+     */
+    public static void setBuildDebug(boolean value) {
+        overriddenByCommand = true;
+        buildDebug = value;
+    }
+
+    /**
+     * v30: покадрові рядки BUILD_TICK («чорна скринька» будівництва).
+     */
+    public static void setBuildTick(boolean value) {
+        overriddenByCommand = true;
+        buildTick = value;
+    }
+
+    /**
+     * v30: ASCII-карти зони в лозі.
+     */
+    public static void setBuildMaps(boolean value) {
+        overriddenByCommand = true;
+        buildMaps = value;
+    }
+
+    public static boolean buildMapsOn() {
+        refreshIfNeeded();
+        return buildMaps;
+    }
+
+    /**
+     * v30: скільки мобів одночасно трасуються покадрово.
+     */
+    public static int buildTraceMobs() {
+        refreshIfNeeded();
+        return traceMobs;
+    }
+
+    /**
+     * v30: скільки разів файл ротувався (щоб конфіг Break_N_Build знову потрапив на початок нового файла).
+     */
+    public static int rotations() {
+        return rotations;
     }
 
     private static void ensureStarted() {
@@ -201,7 +269,7 @@ public final class DebugLog {
         try {
             w = open(dir, file, prev);
             LOGGER.info("[BetterEnemiesAI] debug log -> {}", logPath);
-            String head = "==== BetterEnemiesAI debug log, початок сесії ====\n";
+            String head = "==== BetterEnemiesAI debug log, початок сесії ====\n" + LOG_LEGEND;
             w.write(head);
             bytes += head.length();
         } catch (IOException e) {
@@ -242,8 +310,11 @@ public final class DebugLog {
                     w.flush();
                     w.close();
                     w = open(dir, file, prev);
+                    rotations++;
                     bytes = writeLine(w, new Line(System.currentTimeMillis(),
                             "[SYSTEM] файл досяг ліміту розміру, попередня частина тепер у " + prev.getFileName()));
+                    w.write(LOG_LEGEND);
+                    bytes += LOG_LEGEND.length();
                 }
             }
         } catch (IOException e) {
@@ -278,22 +349,20 @@ public final class DebugLog {
         }
     }
 
-    private static synchronized boolean allowByRate() {
-        long now = System.currentTimeMillis();
-        if (now - windowStartMs >= 1000L) {
-            if (suppressedInWindow > 0) {
-                enqueue("[SYSTEM] ліміт частоти: пропущено " + suppressedInWindow + " рядків за попередню секунду");
-            }
-            windowStartMs = now;
-            windowCount = 0;
-            suppressedInWindow = 0;
+    private static boolean allowByRate(Cat cat) {
+        return switch (cat) {
+            case BUILD_TICK -> RATE_BUILD_TICK.allow("BUILD_TICK: покадрові рядки будівництва");
+            case BUILD, GOALS, PURSUIT, TOWER, ZONE, DIG, PLACE, TEMP, HAZARD, CLUTCH ->
+                    RATE_BUILD.allow("будівництво/копання/вежа");
+            default -> RATE_LEGACY.allow("паркур та решта");
+        };
+    }
+
+    public static void log(Cat cat, String msg) {
+        if (!on(cat) || !allowByRate(cat)) {
+            return;
         }
-        if (windowCount >= MAX_LINES_PER_SECOND) {
-            suppressedInWindow++;
-            return false;
-        }
-        windowCount++;
-        return true;
+        enqueue("[" + cat + "] " + msg);
     }
 
     /**
@@ -322,22 +391,26 @@ public final class DebugLog {
         return BuiltInRegistries.ENTITY_TYPE.getKey(mob.getType()).getPath() + "#" + mob.getId();
     }
 
-    public static void log(Cat cat, String msg) {
-        if (!on(cat) || !allowByRate()) {
+    public static void log(Cat cat, Mob mob, String msg) {
+        if (!on(cat) || !allowByRate(cat)) {
             return;
         }
-        enqueue("[" + cat + "] " + msg);
+        // v30: gt= (ігровий час СВІТУ) - спільна вісь часу для всіх мобів і обох підсистем (паркур/будівництво), t= - лише tickCount моба.
+        enqueue("[" + cat + "] " + tag(mob) + " t=" + (mob == null ? -1 : mob.tickCount)
+                + " gt=" + (mob == null ? -1L : mob.level().getGameTime()) + " | " + msg);
     }
 
     // ------------------------------------------------------------------------------------------
     // Дзеркало чату
     // ------------------------------------------------------------------------------------------
 
-    public static void log(Cat cat, Mob mob, String msg) {
-        if (!on(cat) || !allowByRate()) {
-            return;
-        }
-        enqueue("[" + cat + "] " + tag(mob) + " t=" + (mob == null ? -1 : mob.tickCount) + " | " + msg);
+    public static String status() {
+        refreshIfNeeded();
+        return "debug=" + enabled + " watchdog=" + watchdog + " floorMixin=" + floorMixin
+                + " verboseJump=" + verboseJump + " будівництво=" + buildDebug + " покадровий_будівництва=" + buildTick
+                + " карти=" + buildMaps + " мобів_у_трасуванні=" + traceMobs
+                + " файл=" + (logPath == null ? "(ще не створено)" : logPath)
+                + " записано=" + WRITTEN.get() + " у_черзі=" + QUEUE.size();
     }
 
     /**
@@ -489,13 +562,6 @@ public final class DebugLog {
                 + " ->BLOCKED=" + overriddenToBlocked);
     }
 
-    public static String status() {
-        refreshIfNeeded();
-        return "debug=" + enabled + " watchdog=" + watchdog + " floorMixin=" + floorMixin
-                + " verboseJump=" + verboseJump + " файл=" + (logPath == null ? "(ще не створено)" : logPath)
-                + " записано=" + WRITTEN.get() + " у_черзі=" + QUEUE.size();
-    }
-
     /**
      * Категорії виводу. Префікс у файлі = назва категорії.
      */
@@ -544,7 +610,81 @@ public final class DebugLog {
          * падіння: профіль моба (HP/чари/ефекти), нижній предел, кандидати стрибка вниз і їхня шкода, спуски в шляху (СТРИБОК чи
          * ПІШКИ-ЗРИВ), відрив/приземлення з прогнозом проти факту, будь-яке падіння від 2 блоків (див. FallDebug).
          */
-        FALL
+        FALL,
+        /**
+         * v30: перемикання цілей і ПРІОРИТЕТИ: хто стартував/зупинився, хто кого перехопив, canUse/canContinueToUse, передумови
+         * (canOperate, паркур, вердикти «заблоковано»), детектори флапу/голодування/відсутності прогресу (див. BuildTrace).
+         */
+        GOALS,
+        /**
+         * v30: стан переслідування (CHASING / GOING_TO_LAST_SEEN / SEARCHING) і ціль шляху (PursuitTargetResolver).
+         */
+        PURSUIT,
+        /**
+         * v30: вежа: стадії, зона, колонка стовпа, шари, стіна, проба стрибка, лава, міст до гравця (TowerClimbGoal).
+         */
+        TOWER,
+        /**
+         * v30: зона гравця: скани, розміри, злиття, забування, ASCII-карти.
+         */
+        ZONE,
+        /**
+         * v30: копання (DigThroughWallsGoal): цілі, кандидати блока, ламання, тір швидкості.
+         */
+        DIG,
+        /**
+         * v30: кожна постановка/ламання блока: причина, координати, відмови з кодом, перевірки (темп, гейт, опора, хітбокс, видимість).
+         */
+        PLACE,
+        /**
+         * v30: життєвий цикл тимчасових блоків: запис, зникнення за часом, зламані гравцем, скасований дроп.
+         */
+        TEMP,
+        /**
+         * v30: хазарди, поставлені гравцем (лава/вода/вогонь), і їхнє перекриття мобом.
+         */
+        HAZARD,
+        /**
+         * v30: клатч після нокбеку (спроби, шанси, результат).
+         */
+        CLUTCH,
+        /**
+         * v30: покадрові рядки будівництва для мобів «у фокусі» (чорна скринька). Окремий вимикач {@code debugBuildTick}.
+         */
+        BUILD_TICK
+    }
+
+    /**
+     * v30: ковзне вікно частоти на 1 секунду з лічильником пропущених рядків. Один екземпляр на «групу» категорій.
+     */
+    private static final class RateWindow {
+        private final int max;
+        private long startMs = 0L;
+        private int count = 0;
+        private int suppressed = 0;
+
+        RateWindow(int max) {
+            this.max = max;
+        }
+
+        synchronized boolean allow(String label) {
+            long now = System.currentTimeMillis();
+            if (now - this.startMs >= 1000L) {
+                if (this.suppressed > 0) {
+                    enqueue("[SYSTEM] ліміт частоти (" + label + "): пропущено " + this.suppressed
+                            + " рядків за попередню секунду (ліміт " + this.max + "/с)");
+                }
+                this.startMs = now;
+                this.count = 0;
+                this.suppressed = 0;
+            }
+            if (this.count >= this.max) {
+                this.suppressed++;
+                return false;
+            }
+            this.count++;
+            return true;
+        }
     }
 
     // ------------------------------------------------------------------------------------------

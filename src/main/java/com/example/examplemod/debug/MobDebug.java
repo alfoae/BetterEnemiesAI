@@ -293,6 +293,10 @@ public final class MobDebug {
                 if (g instanceof BuildPathGoal bg) {
                     s.append("\n          ").append(bg.debugState());
                 }
+                // v30: Tower/Dig (раніше їхній стан у знімку не друкувався взагалі)
+                if (g instanceof BuildGoalDebug bd && !(g instanceof BuildPathGoal)) {
+                    s.append("\n          ").append(bd.debugStable()).append(' ').append(bd.debugVolatile());
+                }
                 s.append('\n');
             }
             s.append("    GapJumpAssistGoal.isActive=").append(GapJumpAssistGoal.isActive(mob)).append('\n');
@@ -334,6 +338,13 @@ public final class MobDebug {
 
         section(sb, "КЕШ ШЛЯХУ (EnemyBreak_N_BuildUtils)", s ->
                 s.append("    ").append(EnemyBreak_N_BuildUtils.debugCacheInfo(mob)).append('\n'));
+
+        // v30: повний стан Break_N_Build (передумови, цілі й поля, трекери, зона + карта, тимчасові блоки, шари навколо)
+        try {
+            BuildSnapshot.append(sb, mob);
+        } catch (Throwable t) {
+            sb.append("\n(BuildSnapshot: помилка ").append(t).append(")\n");
+        }
 
         section(sb, "КАРТА БЛОКІВ НАВКОЛО (x→схід, z↓південь; @ = моб; # повний куб, i нерегулярна форма, ~ рідина, . порожньо)", s ->
                 appendBlockMap(s, mob));

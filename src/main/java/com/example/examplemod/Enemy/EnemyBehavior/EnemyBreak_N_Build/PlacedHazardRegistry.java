@@ -1,6 +1,8 @@
 package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 
 import com.example.examplemod.Config;
+import com.example.examplemod.debug.BuildDebug;
+import com.example.examplemod.debug.DebugLog;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
@@ -29,7 +31,14 @@ final class PlacedHazardRegistry {
 
     static void markPlayerPlaced(ServerLevel level, BlockPos pos, long now) {
         long expiresAt = now + (long) Config.PLAYER_HAZARD_MEMORY_SECONDS.get() * 20L;
-        dimensionMap(level).put(pos.immutable(), expiresAt);
+        Map<BlockPos, Long> map = dimensionMap(level);
+        map.put(pos.immutable(), expiresAt);
+        if (BuildDebug.on()) {
+            BuildDebug.log(DebugLog.Cat.HAZARD, "ПОЗНАЧЕНО-ЯК-ХАЗАРД-ГРАВЦЯ", () -> level.dimension().location() + " pos=" + BuildDebug.p(pos)
+                    + " зараз_там=" + BuildDebug.st(level.getBlockState(pos)) + " | пам'ять до gt=" + expiresAt + " (через "
+                    + BuildDebug.ticksText(expiresAt - now) + ") | записів_у_реєстрі_виміру=" + map.size()
+                    + " (записи НІКОЛИ не видаляються - лише ігноруються після терміну)");
+        }
     }
 
     /**

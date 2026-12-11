@@ -5,6 +5,7 @@ import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitB
 import com.example.examplemod.Enemy.EnemyInventory.EnemyStorage.IMobBlockStorage;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpAssistGoal;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpUtils;
+import com.example.examplemod.debug.BuildDebug;
 import com.example.examplemod.debug.DebugLog;
 import com.example.examplemod.debug.MobDebug;
 import net.minecraft.core.BlockPos;
@@ -134,6 +135,12 @@ public final class EnemyBreak_N_BuildUtils {
     private static final Map<Mob, Integer> BRIDGE_GAP_TICKS = new WeakHashMap<>();
 
     public static boolean canOperate(Mob mob) {
+        boolean result = canOperateRaw(mob);
+        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
+        return result;
+    }
+
+    private static boolean canOperateRaw(Mob mob) {
         if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
         if (!(mob.level() instanceof ServerLevel level)) return false;
         if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
@@ -176,6 +183,9 @@ public final class EnemyBreak_N_BuildUtils {
             markComputesSeen(mob, tracker);
             gateLog(mob, "path-parkour", () -> "isPathBlocked=false: паркур триває або щойно скінчився (GapJumpAssistGoal) - "
                     + "будівництво не втручається");
+            if (BuildDebug.on()) {
+                dbgGate(mob, "isPathBlocked", DebugLog.Cat.BUILD);
+            }
             return false;
         }
 
@@ -231,6 +241,10 @@ public final class EnemyBreak_N_BuildUtils {
                             + "заблоковано_тіків=%d/%d минув_grace=%s",
                     heightDifference, heightRaw, navRaw, routeAhead, walkWaiver, rawHeightBlocked, rawNavBlocked,
                     tracker.blockedTicks(mob.tickCount), PURSUIT_GRACE_PERIOD_TICKS, pastGrace));
+        }
+        if (BuildDebug.on()) {
+            dbgPathEval(mob, chasePos, pathTarget, navPath, heightDifference, heightRaw, navRaw, routeAhead, walkWaiver,
+                    rawHeightBlocked, rawNavBlocked, rawBlockedNow, pastGrace, tracker, cache);
         }
         return pastGrace;
     }
@@ -412,6 +426,10 @@ public final class EnemyBreak_N_BuildUtils {
         if (cache == null || cache.lastRealComputeTick == mob.tickCount) {
             return;
         }
+        if (BuildDebug.on()) {
+            BuildDebug.event(DebugLog.Cat.PATH, mob, "КЕШ-ШЛЯХУ-СКИНУТО (invalidatePathCache)", () -> "було: недосяжна_підряд="
+                    + cache.consecutiveUnreachableTicks + " seq=" + cache.computeSeq + " | наступний getOrComputePath порахує шлях ЗАНОВО");
+        }
         cache.consecutiveUnreachableTicks = 0;
         cache.tickComputed = -1;
     }
@@ -438,6 +456,9 @@ public final class EnemyBreak_N_BuildUtils {
         if (isParkourBusy(mob)) {
             tracker.reset();
             markComputesSeen(mob, tracker);
+            if (BuildDebug.on()) {
+                dbgGate(mob, "isNavigationBlocked", DebugLog.Cat.DIG);
+            }
             return false;
         }
 
@@ -483,6 +504,9 @@ public final class EnemyBreak_N_BuildUtils {
                     mob.getX(), mob.getY(), mob.getZ()));
         }
 
+        if (BuildDebug.on()) {
+            dbgNavEval(mob, chasePos, path, routeAhead, rawBlocked, pastGrace, tracker, cache);
+        }
         return pastGrace;
     }
 
@@ -538,6 +562,9 @@ public final class EnemyBreak_N_BuildUtils {
                 result.getX() - mobPos.getX(), result.getY() - mobPos.getY(), result.getZ() - mobPos.getZ(),
                 result));
 
+        if (BuildDebug.on()) {
+            dbgOpenArea(mob, center, mobPos, best, result, centerPassable, centerExcluded);
+        }
         return result;
     }
     private static long freshPathBudgetTick = Long.MIN_VALUE;
@@ -659,6 +686,9 @@ public final class EnemyBreak_N_BuildUtils {
         if (ownTemporaryBlock) {
             temporary.untrack(pos);
         }
+        if (BuildDebug.on()) {
+            dbgBreak(level, mob, pos, state, ownTemporaryBlock, !ownTemporaryBlock && !drop.isEmpty() && mob instanceof IMobBlockStorage);
+        }
     }
 
     /**
@@ -718,6 +748,9 @@ public final class EnemyBreak_N_BuildUtils {
         // закрито лише для GapJumpAssistGoal; але так само отруює кеш звичайний гоп на сходинку, падіння й нокбек.
         // У воді/лаві шлях рахується як і раніше (там createPath() працює).
         if (!mob.onGround() && !mob.isInWaterOrBubble() && !mob.isInLava()) {
+            if (BuildDebug.on()) {
+                dbgPathSkipAir(mob, cache);
+            }
             return cache.path;
         }
 
@@ -759,6 +792,7 @@ public final class EnemyBreak_N_BuildUtils {
             }
         }
 
+        int prevComputeTick = cache.lastRealComputeTick; // v30: лише для логу (скільки тіків минуло між двома справжніми розрахунками)
         Path path = mob.getNavigation().createPath(pathTarget, 0);
         cache.lastRealComputeTick = mob.tickCount;
         cache.computeSeq++;
@@ -781,6 +815,9 @@ public final class EnemyBreak_N_BuildUtils {
         cache.path = path;
         if (DebugLog.on(DebugLog.Cat.PATH)) {
             MobDebug.logPathIfChanged(mob, pathTarget, path, cache.consecutiveUnreachableTicks);
+        }
+        if (BuildDebug.on()) {
+            dbgPathCompute(mob, pathTarget, path, forced, targetChanged, prevComputeTick, cache);
         }
         return path;
     }
@@ -817,27 +854,48 @@ public final class EnemyBreak_N_BuildUtils {
         // v21: темп - найдешевша перевірка, тому ПЕРШОЮ: цілі кличуть placeBlock щотіку, а блок можна не частіше, ніж раз на
         // кілька тіків (вежа/стіна - towerPlaceDelayTicks, міст - 4-5 тіків). Тиха відмова без запису в лог.
         if (!canPlaceNow(mob, reason, now)) {
+            if (BuildDebug.on()) {
+                Long lastPlace = LAST_PLACE_TICK.get(mob);
+                BuildDebug.placePace(mob, now, lastPlace == null ? now : lastPlace, requiredGapTicks(mob, reason));
+            }
             return false;
         }
         String veto = placementVeto(mob, reason);
         if (veto != null) {
             buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА (гейт): " + veto);
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "ГЕЙТ-КОНТЕКСТУ", () -> veto + " | паркур: активний="
+                        + GapJumpAssistGoal.isActive(mob) + " нещодавно=" + isParkourBusy(mob) + " політ_за_планом="
+                        + GapJumpAssistGoal.isFlightOnTrack(mob) + " | " + BuildDebug.mobBrief(mob));
+            }
             return false;
         }
         // ДЕБАГ: кожна "тиха" відмова тепер лишає слід у лозі - раніше placeBlock мовчки робив return.
         BlockState existing = level.getBlockState(pos);
         if (!existing.canBeReplaced()) {
             buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: клітинка не замінювана: " + existing);
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "НЕ-ЗАМІННЮВАНА", () -> "стан_у_клітинці=" + BuildDebug.st(existing)
+                        + " (canBeReplaced()=false) | сусіди: " + BuildDebug.adj(level, pos));
+            }
             return false;
         }
         // v26: виступ спуску - ТІЛЬКИ до стіни (бічний сусід): блок на підлозі/стелі без стіни був би "в повітрі" для спуску
         if (reason == PlaceReason.DROP_LEDGE) {
             if (!hasWallSupport(level, pos)) {
                 buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: нема стіни збоку (виступ у повітрі заборонений)");
+                if (BuildDebug.on()) {
+                    BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-СТІНИ-ЗБОКУ", () -> "виступ спуску можна лише до бічної стіни | сусіди: "
+                            + BuildDebug.adj(level, pos));
+                }
                 return false;
             }
         } else if (!hasAdjacentSolid(level, pos)) {
             buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: нема суміжного isSolid()-блока для опори");
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-ОПОРИ", () -> "жоден із 6 сусідів не isSolid() | сусіди: "
+                        + BuildDebug.adj(level, pos));
+            }
             return false;
         }
 
@@ -850,6 +908,9 @@ public final class EnemyBreak_N_BuildUtils {
         if (!hasDirectSightOfCell(level, mob, pos)) {
             buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString()
                     + ") ВІДМОВА: клітинка не на прямій видимості (між очима моба й нею є блок)");
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-ПРЯМОЇ-ВИДИМОСТІ", () -> dbgLos(level, mob, pos));
+            }
             return false;
         }
 
@@ -875,6 +936,10 @@ public final class EnemyBreak_N_BuildUtils {
 
         long expireAt = now + (long) Config.PLACED_BLOCK_LIFETIME_SECONDS.get() * 20L;
         TemporaryBlockData.get(level).track(pos, expireAt, state.getBlock()); // v20: пам'ятаємо, ЩО поставили
+        if (BuildDebug.on()) {
+            Integer nextGap = BRIDGE_GAP_TICKS.get(mob);
+            BuildDebug.placeDone(mob, reason, pos, existing, state, now, expireAt, nextGap == null ? -1 : nextGap, level);
+        }
         return true;
     }
 
@@ -919,11 +984,20 @@ public final class EnemyBreak_N_BuildUtils {
         if (reason == PlaceReason.CLUTCH || reason == PlaceReason.DROP_LEDGE || !TerraformRules.jumpClears(lift)) {
             buildLog(mob, head + "ВІДМОВА: хітбокс моба перетинає клітинку, і стрибок її не звільнить (треба піднятись на "
                     + String.format("%.2f", lift) + " бл)");
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "ХІТБОКС-СТРИБОК-НЕ-ЗВІЛЬНИТЬ", () -> "треба_піднятись=" + BuildDebug.f2(lift)
+                        + " бл (jumpClears=" + TerraformRules.jumpClears(lift) + "; для CLUTCH/DROP_LEDGE відкладення заборонене) | "
+                        + dbgHitbox(mob, pos));
+            }
             return;
         }
         Integer giveUpUntil = HITBOX_GIVE_UP_UNTIL.get(mob);
         if (giveUpUntil != null && mob.tickCount < giveUpUntil) {
             buildLog(mob, head + "ПАУЗА: стрибки заради хітбокса вже не допомогли, чекаю " + (giveUpUntil - mob.tickCount) + " тіків");
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "ХІТБОКС-ПАУЗА", () -> "пауза після невдалих стрибків ще "
+                        + (giveUpUntil - mob.tickCount) + " тіків");
+            }
             return;
         }
         PendingPlacement pending = PENDING_PLACEMENT.get(mob);
@@ -934,6 +1008,10 @@ public final class EnemyBreak_N_BuildUtils {
         if (!mob.onGround()) {
             buildLog(mob, head + "ЧЕКАЮ: хітбокс моба ще перетинає клітинку, моб у повітрі (треба піднятись на "
                     + String.format("%.2f", lift) + " бл)");
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "ХІТБОКС-ЧЕКАЮ-У-ПОВІТРІ", () -> "треба_піднятись=" + BuildDebug.f2(lift)
+                        + " бл | " + dbgHitbox(mob, pos) + " | " + BuildDebug.mobBrief(mob));
+            }
             return;
         }
         if (pending.jumps >= TerraformRules.PENDING_MAX_JUMPS) {
@@ -941,6 +1019,11 @@ public final class EnemyBreak_N_BuildUtils {
             HITBOX_GIVE_UP_UNTIL.put(mob, mob.tickCount + TerraformRules.PENDING_GIVE_UP_COOLDOWN_TICKS);
             buildLog(mob, head + "ВІДМОВА: хітбокс моба заважає навіть після " + TerraformRules.PENDING_MAX_JUMPS
                     + " стрибків (пауза " + TerraformRules.PENDING_GIVE_UP_COOLDOWN_TICKS + " тіків)");
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.PLACE, mob, "ВІДМОВА[" + reason + "] ХІТБОКС-ЗДАЮСЬ pos=" + BuildDebug.p(pos),
+                        () -> "після " + TerraformRules.PENDING_MAX_JUMPS + " стрибків хітбокс усе ще заважає; пауза "
+                                + TerraformRules.PENDING_GIVE_UP_COOLDOWN_TICKS + " тіків | " + dbgHitbox(mob, pos));
+            }
             return;
         }
         pending.jumps++;
@@ -950,6 +1033,12 @@ public final class EnemyBreak_N_BuildUtils {
         com.example.examplemod.debug.HopAudit.noteJumpRequest(mob, "EnemyBreak_N_BuildUtils.hopToPlace");
         mob.getJumpControl().jump();
         buildLog(mob, head + "ВІДКЛАДЕНО: хітбокс моба перетинає клітинку - підстрибую (спроба " + pending.jumps + "), поставлю в польоті");
+        if (BuildDebug.on()) {
+            final int jumpNumber = pending.jumps;
+            BuildDebug.event(DebugLog.Cat.PLACE, mob, "ВІДКЛАДЕНО[" + reason + "] pos=" + BuildDebug.p(pos) + " ХІТБОКС-ПІДСТРИБУЮ", () ->
+                    "спроба " + jumpNumber + "/" + TerraformRules.PENDING_MAX_JUMPS + " треба_піднятись=" + BuildDebug.f2(lift)
+                            + " | " + dbgHitbox(mob, pos) + " | " + BuildDebug.mobBrief(mob));
+        }
     }
 
     /**
@@ -964,6 +1053,11 @@ public final class EnemyBreak_N_BuildUtils {
         }
         if (mob.tickCount - pending.createdTick > TerraformRules.PENDING_PLACEMENT_TTL_TICKS) {
             PENDING_PLACEMENT.remove(mob);
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.PLACE, mob, "ВІДКЛАДЕНИЙ-БЛОК-ПРОТЕРМІНОВАНО[" + pending.reason + "] pos=" + BuildDebug.p(pending.pos),
+                        () -> "вік " + (mob.tickCount - pending.createdTick) + " тіків > TTL " + TerraformRules.PENDING_PLACEMENT_TTL_TICKS
+                                + ", стрибків було " + pending.jumps);
+            }
             return;
         }
         placeBlock(level, pending.pos, mob, pending.reason);
@@ -983,10 +1077,18 @@ public final class EnemyBreak_N_BuildUtils {
             freshPathBudgetUsed = 0;
         }
         if (freshPathBudgetUsed >= MAX_FRESH_PATH_REQUESTS_PER_TICK) {
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.PATH, mob, "ПРОБА-ШЛЯХУ ВІДХИЛЕНО (бюджет тіку)", () -> "використано "
+                        + freshPathBudgetUsed + "/" + MAX_FRESH_PATH_REQUESTS_PER_TICK + " свіжих A* цього тіку (gt=" + now + ") - викликач спробує пізніше");
+            }
             return false; // бюджет цього тіку вичерпано - викликач спробує наступного разу
         }
         freshPathBudgetUsed++;
         NAV_CACHE.computeIfAbsent(mob, m -> new NavCache()).forceFresh = true;
+        if (BuildDebug.on()) {
+            BuildDebug.event(DebugLog.Cat.PATH, mob, "ПРОБА-ШЛЯХУ ДОЗВОЛЕНО", () -> "наступний getOrComputePath порахує A* мимо кешу й тротлінгу"
+                    + " (бюджет тіку " + freshPathBudgetUsed + "/" + MAX_FRESH_PATH_REQUESTS_PER_TICK + ")");
+        }
         return true;
     }
 
@@ -1053,6 +1155,221 @@ public final class EnemyBreak_N_BuildUtils {
         int wantFreshTickNav = TerraformRules.NO_TICK;
         // v20: наступний getOrComputePath зобов'язаний порахувати шлях СПРАВЖНЬО (див. requestFreshPath).
         boolean forceFresh = false;
+    }
+
+    /**
+     * Вердикт трекера isPathBlocked БЕЗ перерахунку ({@code null} - запису ще нема).
+     */
+    public static Boolean debugPathVerdict(Mob mob) {
+        TerraformRules.BlockedTracker t = PATH_BLOCKED_TRACKER.get(mob);
+        return t == null ? null : t.verdict();
+    }
+
+    // =========================================================================================================
+    // v30 DEBUG (Break_N_Build): ЛИШЕ ЧИТАННЯ. Усе нижче викликається тільки коли BuildDebug.on() і не змінює стан гри
+    // (кеш шляху, трекери, світ) - дебаг не має права впливати на поведінку мобів.
+    // =========================================================================================================
+
+    /**
+     * Вердикт трекера isNavigationBlocked БЕЗ перерахунку ({@code null} - запису ще нема).
+     */
+    public static Boolean debugNavVerdict(Mob mob) {
+        TerraformRules.BlockedTracker t = NAV_BLOCKED_TRACKER.get(mob);
+        return t == null ? null : t.verdict();
+    }
+
+    /**
+     * Скільки тіків поспіль «сире» заблоковано (максимум за двома трекерами; 0 - не заблоковано).
+     */
+    public static int debugBlockedTicks(Mob mob) {
+        int a = 0;
+        int b = 0;
+        TerraformRules.BlockedTracker p = PATH_BLOCKED_TRACKER.get(mob);
+        if (p != null) {
+            a = p.blockedTicks(mob.tickCount);
+        }
+        TerraformRules.BlockedTracker n = NAV_BLOCKED_TRACKER.get(mob);
+        if (n != null) {
+            b = n.blockedTicks(mob.tickCount);
+        }
+        return Math.max(a, b);
+    }
+
+    /**
+     * Номер останнього справжнього обчислення шляху (-1, якщо кешу ще нема).
+     */
+    public static int debugComputeSeq(Mob mob) {
+        NavCache c = NAV_CACHE.get(mob);
+        return c == null ? -1 : c.computeSeq;
+    }
+
+    private static String dbgTrackerText(String name, TerraformRules.BlockedTracker t, int now) {
+        if (t == null) {
+            return name + "=нема_запису";
+        }
+        return name + "{вердикт=" + t.verdict() + " сире_заблоковано_тіків=" + t.blockedTicks(now) + "/" + PURSUIT_GRACE_PERIOD_TICKS
+                + " серія_з_тіку=" + (t.sinceTick() == TerraformRules.NO_TICK ? "—" : String.valueOf(t.sinceTick()))
+                + " бачив_обчислення_seq=" + t.seenComputeSeq() + "}";
+    }
+
+    /**
+     * Обидва трекери «заблоковано» одним рядком (для покадрового рядка й знімків).
+     */
+    public static String debugTrackers(Mob mob) {
+        int now = mob.tickCount;
+        return dbgTrackerText("isPathBlocked", PATH_BLOCKED_TRACKER.get(mob), now) + " "
+                + dbgTrackerText("isNavigationBlocked", NAV_BLOCKED_TRACKER.get(mob), now)
+                + " grace=" + PURSUIT_GRACE_PERIOD_TICKS + "т детектор_зависання_паркуру=" + (PARKOUR_STALL.get(mob) == null ? "нема" : "є");
+    }
+
+    /**
+     * Темп і відкладені блоки одним рядком: коли був останній блок, які потрібні розриви, чи є відкладена постановка.
+     */
+    public static String debugPlaceState(Mob mob) {
+        Long last = LAST_PLACE_TICK.get(mob);
+        Integer bridgeGap = BRIDGE_GAP_TICKS.get(mob);
+        PendingPlacement pending = PENDING_PLACEMENT.get(mob);
+        Integer giveUp = HITBOX_GIVE_UP_UNTIL.get(mob);
+        long gt = mob.level().getGameTime();
+        return "останній_блок=" + (last == null ? "ніколи" : (gt - last) + "т тому")
+                + " розрив_мосту=" + (bridgeGap == null ? "—" : bridgeGap + "т")
+                + " потрібний_розрив(міст/вежа/підлога_піларингу/решта)="
+                + requiredGapTicks(mob, PlaceReason.BRIDGE_STEP) + "/" + requiredGapTicks(mob, PlaceReason.TOWER_STRUCTURE) + "/"
+                + requiredGapTicks(mob, PlaceReason.PILLAR_FLOOR) + "/" + requiredGapTicks(mob, PlaceReason.EDGE_CATCH) + "т"
+                + " відкладений_блок=" + (pending == null ? "нема" : BuildDebug.p(pending.pos) + "[" + pending.reason + "] стрибків="
+                + pending.jumps + " вік=" + (mob.tickCount - pending.createdTick) + "т")
+                + " пауза_хітбокса=" + (giveUp == null || mob.tickCount >= giveUp ? "нема" : "ще " + (giveUp - mob.tickCount) + "т");
+    }
+
+    private static void dbgGate(Mob mob, String which, DebugLog.Cat cat) {
+        BuildDebug.change(cat, mob, "gate|" + which, "паркур", 40, () -> "ВЕРДИКТ " + which + "=false ← ПАРКУР: GapJumpAssistGoal активний ("
+                + GapJumpAssistGoal.isActive(mob) + ") або був активний щойно (≤" + TerraformRules.PARKOUR_COOLDOWN_TICKS
+                + " тіків); трекер скинуто, будівництво/копання не втручаються | " + debugTrackers(mob));
+    }
+
+    private static void dbgPathEval(Mob mob, Vec3 chasePos, BlockPos pathTarget, Path navPath, double heightDifference,
+                                    boolean heightRaw, boolean navRaw, boolean routeAhead, boolean walkWaiver,
+                                    boolean rawHeightBlocked, boolean rawNavBlocked, boolean rawBlockedNow, boolean pastGrace,
+                                    TerraformRules.BlockedTracker tracker, NavCache cache) {
+        // коли «сире» заблоковано - кожне нове спостереження пишемо (видно весь відлік grace); інакше - за зміною + нагадування
+        String sig = rawBlockedNow ? "Б" + cache.computeSeq
+                : heightRaw + "|" + navRaw + "|" + routeAhead + "|" + walkWaiver + "|" + pastGrace;
+        // у спокійній погоні (нічого не заблоковано, виправдань нема) - лише зміни; у «цікавому» стані - ще й нагадування раз на 40 тіків
+        BuildDebug.change(DebugLog.Cat.BUILD, mob, "eval|path", sig, rawBlockedNow || routeAhead || walkWaiver ? 40 : 0, () -> {
+            int nodes = navPath == null ? -1 : navPath.getNodeCount();
+            Node end = navPath != null && navPath.getNodeCount() > 0 ? navPath.getEndNode() : null;
+            double hd = horizontalDistance(mob, pathTarget);
+            return "ОЦІНКА isPathBlocked | chasePos=" + BuildDebug.v(chasePos) + " ціль_шляху=" + BuildDebug.p(pathTarget)
+                    + " (живий_гравець=" + PursuitEnemyBehavior.isLiveChasing(mob) + ") ноги_моба=" + BuildDebug.p(feetCell(mob))
+                    + " моб.y=" + BuildDebug.f(mob.getY())
+                    + " | ВИСОТА: Δ(ціль.y-моб.y)=" + BuildDebug.f2(heightDifference) + " поріг≥2.0 -> сире=" + heightRaw
+                    + " | НАВІГАЦІЯ: canReach=" + (navPath != null && navPath.canReach()) + " вузлів=" + nodes + " кінець="
+                    + (end == null ? "—" : "(" + end.x + "," + end.y + "," + end.z + ")") + " -> сире=" + navRaw
+                    + " | ВИПРАВДАННЯ: паркур_попереду=" + routeAhead + " звичайний_прохід=" + walkWaiver
+                    + " (ліміт_вузлів=" + BuildDebug.f2(TerraformRules.WALK_DETOUR_FACTOR * hd + TerraformRules.WALK_DETOUR_SLACK)
+                    + " гор.відстань=" + BuildDebug.f2(hd) + ")"
+                    + " => висота=" + rawHeightBlocked + " навігація=" + rawNavBlocked + " ⇒ сире_заблоковано=" + rawBlockedNow
+                    + " | " + dbgTrackerText("трекер", tracker, mob.tickCount)
+                    + " | кеш: seq=" + cache.computeSeq + " останній_розрахунок=" + (mob.tickCount - cache.lastRealComputeTick)
+                    + "т тому недосяжна_підряд=" + cache.consecutiveUnreachableTicks
+                    + " | ВЕРДИКТ(минув grace " + PURSUIT_GRACE_PERIOD_TICKS + "т)=" + pastGrace;
+        });
+    }
+
+    private static void dbgNavEval(Mob mob, Vec3 chasePos, Path path, boolean routeAhead, boolean rawBlocked, boolean pastGrace,
+                                   TerraformRules.BlockedTracker tracker, NavCache cache) {
+        String sig = rawBlocked ? "Б" + cache.computeSeq : routeAhead + "|" + pastGrace;
+        BuildDebug.change(DebugLog.Cat.DIG, mob, "eval|nav", sig, rawBlocked || routeAhead ? 40 : 0, () -> {
+            Node end = path != null && path.getNodeCount() > 0 ? path.getEndNode() : null;
+            return "ОЦІНКА isNavigationBlocked | chasePos=" + BuildDebug.v(chasePos) + " ціль_шляху=" + BuildDebug.p(resolvePathTargetPeek(mob))
+                    + " | НАВІГАЦІЯ: canReach=" + (path != null && path.canReach()) + " вузлів=" + (path == null ? -1 : path.getNodeCount())
+                    + " кінець=" + (end == null ? "—" : "(" + end.x + "," + end.y + "," + end.z + ")")
+                    + " | ВИПРАВДАННЯ: паркур_попереду=" + routeAhead + " ⇒ сире_заблоковано=" + rawBlocked
+                    + " | " + dbgTrackerText("трекер", tracker, mob.tickCount)
+                    + " | кеш: seq=" + cache.computeSeq + " недосяжна_підряд=" + cache.consecutiveUnreachableTicks
+                    + " | ВЕРДИКТ(минув grace " + PURSUIT_GRACE_PERIOD_TICKS + "т)=" + pastGrace;
+        });
+    }
+
+    /**
+     * Ціль шляху, яку вже вирахував кеш (без виклику resolvePathTarget - той оновлює LAST_GROUNDED).
+     */
+    private static BlockPos resolvePathTargetPeek(Mob mob) {
+        NavCache c = NAV_CACHE.get(mob);
+        return c == null ? null : c.pathTarget;
+    }
+
+    private static void dbgOpenArea(Mob mob, BlockPos center, BlockPos mobPos, BlockPos best, BlockPos result,
+                                    boolean centerPassable, boolean centerExcluded) {
+        BuildDebug.change(DebugLog.Cat.BUILD, mob, "openArea", center.asLong() + "|" + result.asLong(), 40, () ->
+                "ПОШУК-ВІДКРИТОЇ-ПЛОЩІ центр(=ціль_шляху)=" + BuildDebug.p(center) + " центр_прохідний=" + centerPassable
+                        + " центр_виключено_близькістю_до_моба=" + centerExcluded + " | ноги_моба=" + BuildDebug.p(mobPos)
+                        + " | РЕЗУЛЬТАТ=" + BuildDebug.p(result) + (best != null ? " (знайдено найближчу до центру прохідну колонку)"
+                        : " (НІЧОГО не знайдено у вікні → fallback на центр)")
+                        + " | зсув_від_центру=(" + (result.getX() - center.getX()) + "," + (result.getY() - center.getY()) + ","
+                        + (result.getZ() - center.getZ()) + ") зсув_від_моба=(" + (result.getX() - mobPos.getX()) + ","
+                        + (result.getY() - mobPos.getY()) + "," + (result.getZ() - mobPos.getZ()) + ")"
+                        + " | вікно=±" + SEARCH_XZ_RADIUS + " по XZ, ±" + SEARCH_Y_RADIUS + " по Y, виключаю кандидатів з відстанню² до ніг моба ≤ "
+                        + MIN_CANDIDATE_DIST_SQ + " (занадто близько, моб уже там)");
+    }
+
+    private static void dbgBreak(Level level, Mob mob, BlockPos pos, BlockState state, boolean own, boolean wantStore) {
+        int stacks = 0;
+        int items = 0;
+        if (mob instanceof IMobBlockStorage st) {
+            for (ItemStack s : st.getDugBlocks()) {
+                stacks++;
+                items += s.getCount();
+            }
+        }
+        BuildDebug.blockBroken(mob, pos, state, own, wantStore, stacks, items, level);
+    }
+
+    private static void dbgPathSkipAir(Mob mob, NavCache cache) {
+        BuildDebug.change(DebugLog.Cat.PATH, mob, "skip|air", "повітря", 40, () ->
+                "ШЛЯХ-ПРОПУСК у повітрі: onGround=false (не у воді/лаві) -> віддаю кеш без розрахунку: " + MobDebug.pathBrief(cache.path)
+                        + " seq=" + cache.computeSeq + " | " + BuildDebug.mobBrief(mob));
+    }
+
+    private static void dbgPathCompute(Mob mob, BlockPos pathTarget, Path path, boolean forced, boolean targetChanged,
+                                       int prevComputeTick, NavCache cache) {
+        Node end = path != null && path.getNodeCount() > 0 ? path.getEndNode() : null;
+        // шлях ДОСЯЖНИЙ (звичайна погоня за гравцем, що рухається) - пишемо лише перехід «досяжний <-> ні»; недосяжний - з координатами й нагадуванням
+        boolean reachable = path != null && path.canReach();
+        String sig = reachable ? "досяжний" : pathTarget.asLong() + "|" + (end == null ? "—" : end.x + "," + end.y + "," + end.z);
+        BuildDebug.change(DebugLog.Cat.PATH, mob, "compute", sig, reachable ? 0 : 40, () ->
+                "ШЛЯХ-РОЗРАХУНОК (справжній createPath) ціль=" + BuildDebug.p(pathTarget) + " | причина: примусово(проба_вежі)=" + forced
+                        + " ціль_змінилась=" + targetChanged + " минуло_від_попереднього=" + (cache.lastRealComputeTick - prevComputeTick) + "т"
+                        + " | результат: canReach=" + (path != null && path.canReach()) + " вузлів=" + (path == null ? -1 : path.getNodeCount())
+                        + " кінець=" + (end == null ? "—" : "(" + end.x + "," + end.y + "," + end.z + ")")
+                        + " | недосяжна_підряд=" + cache.consecutiveUnreachableTicks + " seq=" + cache.computeSeq
+                        + " | " + MobDebug.pathBrief(path));
+    }
+
+    private static String dbgHitbox(Mob mob, BlockPos pos) {
+        AABB b = mob.getBoundingBox();
+        return "хітбокс_моба=[" + BuildDebug.f(b.minX) + "," + BuildDebug.f(b.minY) + "," + BuildDebug.f(b.minZ) + " → "
+                + BuildDebug.f(b.maxX) + "," + BuildDebug.f(b.maxY) + "," + BuildDebug.f(b.maxZ) + "] клітинка=["
+                + pos.getX() + "," + pos.getY() + "," + pos.getZ() + " → " + (pos.getX() + 1) + "," + (pos.getY() + 1) + ","
+                + (pos.getZ() + 1) + "]";
+    }
+
+    /**
+     * Кожен із променів видимості до клітинки: вільний чи в який блок упирається (рахується лише коли пишемо відмову).
+     */
+    private static String dbgLos(Level level, Mob mob, BlockPos pos) {
+        Vec3 eye = mob.getEyePosition();
+        StringBuilder sb = new StringBuilder("очі=").append(BuildDebug.v(eye)).append(" промені(").append(TerraformRules.LOS_SAMPLES.length)
+                .append("): ");
+        int i = 0;
+        for (double[] s : TerraformRules.LOS_SAMPLES) {
+            Vec3 to = new Vec3(pos.getX() + s[0], pos.getY() + s[1], pos.getZ() + s[2]);
+            ClipContext ctx = new ClipContext(eye, to, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mob);
+            net.minecraft.world.phys.BlockHitResult hit = level.clip(ctx);
+            sb.append('#').append(i++).append("→").append(hit.getType() == HitResult.Type.MISS ? "вільно"
+                    : "упирається_в" + BuildDebug.p(hit.getBlockPos()) + "=" + BuildDebug.st(level.getBlockState(hit.getBlockPos()))).append("; ");
+        }
+        return sb.toString();
     }
 
     /** v19: блок, відкладений через власний хітбокс моба. */

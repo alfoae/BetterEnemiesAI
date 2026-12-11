@@ -2,6 +2,8 @@ package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 
 import com.example.examplemod.Config;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyBehavior;
+import com.example.examplemod.debug.BuildDebug;
+import com.example.examplemod.debug.DebugLog;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.server.level.ServerLevel;
@@ -165,8 +167,13 @@ public final class TowerZoneData {
 
     private static TowerZoneData resolveOrCreate(UUID playerId, long now, ServerLevel level) {
         purgeIfStale(playerId, now, level);
+        boolean existed = BY_PLAYER.containsKey(playerId);
         TowerZoneData zone = BY_PLAYER.computeIfAbsent(playerId, id -> new TowerZoneData());
         zone.linkedPlayerIds.add(playerId);
+        if (!existed && BuildDebug.on()) {
+            BuildDebug.log(DebugLog.Cat.ZONE, "ЗОНУ СТВОРЕНО", () -> "гравець=" + playerId + " gt=" + now
+                    + " (зони не було: перший моб, що лізе вгору до цього гравця, або стару було забуто)");
+        }
         return zone;
     }
 
@@ -187,6 +194,11 @@ public final class TowerZoneData {
         boolean noMobsLeftAlive = !existing.activeMobIds.isEmpty() && allDead(existing.activeMobIds, level);
 
         if (timedOut || noMobsLeftAlive) {
+            if (BuildDebug.on()) {
+                BuildDebug.log(DebugLog.Cat.ZONE, "ЗОНУ ЗАБУТО", () -> "причина: "
+                        + (timedOut ? "ніхто не торкався понад " + (IDLE_FORGET_TICKS / 20L) + "с (торкались " + (now - existing.lastTouchedGameTime) + "т тому) " : "")
+                        + (noMobsLeftAlive ? "жоден із активних мобів зони вже не живий " : "") + "| " + existing.debugSummary());
+            }
             for (UUID linked : existing.linkedPlayerIds) {
                 BY_PLAYER.remove(linked, existing); // тільки якщо й досі вказує саме на цей об'єкт
             }
@@ -225,6 +237,10 @@ public final class TowerZoneData {
 
         BY_PLAYER.put(primaryId, merged);
         BY_PLAYER.put(otherId, merged);
+        if (BuildDebug.on()) {
+            BuildDebug.log(DebugLog.Cat.ZONE, "ЗОНИ ОБ'ЄДНАНО", () -> "основний_гравець=" + primaryId + " доданий_гравець=" + otherId
+                    + " доданий_був_без_зони=" + otherWasNew + " | результат: " + merged.debugSummary());
+        }
 
         // Гравця, якого щойно долучили, одразу скануємо - інакше "обєднана зона" аж до наступного
         // разу, коли хтось буде лізти саме до нього, включала б лише його порожню стартову клітинку.
@@ -411,52 +427,11 @@ public final class TowerZoneData {
         return best;
     }
 
-    private void rescan(ServerLevel level, Player player, long now) {
-        // ФІКС (живий тест: "стрибаю - зона росте на 2 блоки, не на 1"): getOnPos() під час
-        // польоту (не на землі) - це НЕ реальна опорна поверхня, а груба floor(поточний_Y - 0.2)
-        // від фактичної висоти гравця в повітрі; на звичайному стрибку без буста (~1.25 блока)
-        // саме через це заокруглення воно може стрибнути одразу на 2, а не на 1, залежно від
-        // дробової частини Y, з якої стрибок почався. lastScanGameTime свідомо НЕ чіпаємо -
-        // наступний тік одразу спробує ще раз (а не жде повний новий SCAN_INTERVAL_TICKS), тож
-        // це лише невелика затримка до приземлення, а не пропущене сканування.
-        if (!player.onGround()) return;
-
-        this.lastScanGameTime = now;
-
-        BlockPos standingPos = player.getOnPos().above();
-        PlatformScanner.Result result = PlatformScanner.scan(
-                level, standingPos,
-                Config.TOWER_ZONE_SCAN_RADIUS.get(),
-                Config.TOWER_ZONE_GAP_MERGE_BLOCKS.get());
-
-        double attackRange = PlayerReachUtils.getRawEntityInteractionRange(player);
-        double blockRange = PlayerReachUtils.getRawBlockInteractionRange(player);
-        double rawReach = PlayerReachUtils.getCombinedRawReach(player); // = max(attackRange, blockRange) + 2
-        double cappedReach = PlayerReachUtils.getReachCappedForZoneSizing(player);
-        int reachBlocks = (int) Math.ceil(cappedReach);
-
-        for (Map.Entry<Long, Integer> entry : result.columns().entrySet()) {
-            // МОНОТОННО щодо ЧЛЕНСТВА (ключ ніколи не видаляється), але Y перезаписуємо на
-            // актуальний з цього скану - для посадки важливо знати РЕАЛЬНУ поверхню зараз, а не
-            // історичну (на відміну від самого факту "ця колонка колись була площею", який має
-            // лишатись назавжди заради буфера/безпеки).
-            this.platformColumns.put(entry.getKey(), entry.getValue());
-        }
-
-        this.full7x7Center = result.full7x7Center(); // "живе" значення цього скану, див. джавадок класу
-
-        // ФІКС ("дах до неба по сходах"): дах тепер рахуємо ПОКЛІТИННО від НАЙБЛИЖЧОЇ ділянки
-        // площі, а не одним глобальним максимумом по всій накопиченій площі - див. клас-джавадок
-        // і javadoc bufferBoundaryWithRoof.
-        Map<Long, Integer> freshRoofBuffer = bufferBoundaryWithRoof(this.platformColumns, reachBlocks, cappedReach);
-        for (Map.Entry<Long, Integer> e : freshRoofBuffer.entrySet()) {
-            this.bufferedFootprintXZ.merge(e.getKey(), e.getValue(), Math::max);
-        }
-
-        this.buildExclusionXZ.addAll(bufferBoundary(this.platformColumns.keySet(),
-                reachBlocks + BUILD_GAP_EXTRA_BLOCKS, cappedReach + BUILD_GAP_EXTRA_BLOCKS));
-
-        debugReport(level, player, result, attackRange, blockRange, rawReach, cappedReach);
+    /**
+     * Зона гравця без побічних ефектів ({@code null}, якщо її нема).
+     */
+    public static TowerZoneData debugGet(UUID playerId) {
+        return BY_PLAYER.get(playerId);
     }
 
     private boolean allNeighborsKnown(int x, int z) {
@@ -615,6 +590,75 @@ public final class TowerZoneData {
         spawnBoundaryParticles(level);
     }
 
+    private void rescan(ServerLevel level, Player player, long now) {
+        // ФІКС (живий тест: "стрибаю - зона росте на 2 блоки, не на 1"): getOnPos() під час
+        // польоту (не на землі) - це НЕ реальна опорна поверхня, а груба floor(поточний_Y - 0.2)
+        // від фактичної висоти гравця в повітрі; на звичайному стрибку без буста (~1.25 блока)
+        // саме через це заокруглення воно може стрибнути одразу на 2, а не на 1, залежно від
+        // дробової частини Y, з якої стрибок почався. lastScanGameTime свідомо НЕ чіпаємо -
+        // наступний тік одразу спробує ще раз (а не жде повний новий SCAN_INTERVAL_TICKS), тож
+        // це лише невелика затримка до приземлення, а не пропущене сканування.
+        if (!player.onGround()) {
+            if (BuildDebug.on()) {
+                BuildDebug.changeGlobal(DebugLog.Cat.ZONE, "scan-air|" + player.getUUID(), "повітря", 3000L, () ->
+                        "СКАН-ЗОНИ ВІДКЛАДЕНО: гравець " + player.getName().getString() + " у повітрі (onGround=false) - getOnPos() у польоті"
+                                + " ненадійний, чекаю приземлення; lastScanGameTime не чіпаю (спроба щотіку)");
+            }
+            return;
+        }
+
+        this.lastScanGameTime = now;
+        final long scanStartNanos = System.nanoTime(); // v30 DEBUG: скільки мкс іде на скан (для діагностики лагів)
+
+        BlockPos standingPos = player.getOnPos().above();
+        PlatformScanner.Result result = PlatformScanner.scan(
+                level, standingPos,
+                Config.TOWER_ZONE_SCAN_RADIUS.get(),
+                Config.TOWER_ZONE_GAP_MERGE_BLOCKS.get());
+
+        double attackRange = PlayerReachUtils.getRawEntityInteractionRange(player);
+        double blockRange = PlayerReachUtils.getRawBlockInteractionRange(player);
+        double rawReach = PlayerReachUtils.getCombinedRawReach(player); // = max(attackRange, blockRange) + 2
+        double cappedReach = PlayerReachUtils.getReachCappedForZoneSizing(player);
+        int reachBlocks = (int) Math.ceil(cappedReach);
+
+        for (Map.Entry<Long, Integer> entry : result.columns().entrySet()) {
+            // МОНОТОННО щодо ЧЛЕНСТВА (ключ ніколи не видаляється), але Y перезаписуємо на
+            // актуальний з цього скану - для посадки важливо знати РЕАЛЬНУ поверхню зараз, а не
+            // історичну (на відміну від самого факту "ця колонка колись була площею", який має
+            // лишатись назавжди заради буфера/безпеки).
+            this.platformColumns.put(entry.getKey(), entry.getValue());
+        }
+
+        this.full7x7Center = result.full7x7Center(); // "живе" значення цього скану, див. джавадок класу
+
+        // ФІКС ("дах до неба по сходах"): дах тепер рахуємо ПОКЛІТИННО від НАЙБЛИЖЧОЇ ділянки
+        // площі, а не одним глобальним максимумом по всій накопиченій площі - див. клас-джавадок
+        // і javadoc bufferBoundaryWithRoof.
+        Map<Long, Integer> freshRoofBuffer = bufferBoundaryWithRoof(this.platformColumns, reachBlocks, cappedReach);
+        for (Map.Entry<Long, Integer> e : freshRoofBuffer.entrySet()) {
+            this.bufferedFootprintXZ.merge(e.getKey(), e.getValue(), Math::max);
+        }
+
+        this.buildExclusionXZ.addAll(bufferBoundary(this.platformColumns.keySet(),
+                reachBlocks + BUILD_GAP_EXTRA_BLOCKS, cappedReach + BUILD_GAP_EXTRA_BLOCKS));
+
+        debugReport(level, player, result, attackRange, blockRange, rawReach, cappedReach);
+
+        if (BuildDebug.on()) {
+            final long micros = (System.nanoTime() - scanStartNanos) / 1000L;
+            final String sig = this.platformColumns.size() + "|" + this.bufferedFootprintXZ.size() + "|" + this.buildExclusionXZ.size()
+                    + "|" + this.full7x7Center + "|" + this.activeMobIds.size() + "|" + this.linkedPlayerIds.size();
+            BuildDebug.changeGlobal(DebugLog.Cat.ZONE, "scan|" + player.getUUID(), sig, 5000L, () ->
+                    dbgScanLine(player, standingPos, result, attackRange, blockRange, rawReach, cappedReach, reachBlocks, micros));
+        }
+    }
+
+    // =====================================================================================================
+    // v30 DEBUG (Break_N_Build): ЛИШЕ ЧИТАННЯ для debug-пакета (карти, знімки, рядки логу). Нічого не змінює й, на відміну від
+    // peek(), НЕ чистить застарілі зони (дебаг не має права впливати на поведінку).
+    // =====================================================================================================
+
     private void spawnBoundaryParticles(ServerLevel level) {
         int shown = 0;
         for (Map.Entry<Long, Integer> entry : this.bufferedFootprintXZ.entrySet()) {
@@ -625,5 +669,104 @@ public final class TowerZoneData {
                     1, 0.0, 0.0, 0.0, 0.0);
             if (++shown > 400) break; // запобіжник - не спамити пакетами на дуже великій зоні
         }
+    }
+
+    /**
+     * Y площі в колонці (x,z) або {@code null}, якщо колонка не належить площі.
+     */
+    public Integer debugPlatformY(int x, int z) {
+        return this.platformColumns.get(PlatformScanner.key(x, z));
+    }
+
+    /**
+     * Дах буфера в колонці (x,z) або {@code null}, якщо колонка не в буфері «чесної лінії».
+     */
+    public Integer debugRoofAt(int x, int z) {
+        return this.bufferedFootprintXZ.get(PlatformScanner.key(x, z));
+    }
+
+    /**
+     * {@code {minX, maxX, minZ, maxZ}} усієї зони (площа + буфер + кільце заборони) або {@code null}, якщо порожня.
+     */
+    public int[] debugBounds() {
+        int minX = Integer.MAX_VALUE;
+        int maxX = Integer.MIN_VALUE;
+        int minZ = Integer.MAX_VALUE;
+        int maxZ = Integer.MIN_VALUE;
+        boolean any = false;
+        for (Long k : this.buildExclusionXZ) {
+            int x = PlatformScanner.unpackX(k);
+            int z = PlatformScanner.unpackZ(k);
+            minX = Math.min(minX, x);
+            maxX = Math.max(maxX, x);
+            minZ = Math.min(minZ, z);
+            maxZ = Math.max(maxZ, z);
+            any = true;
+        }
+        for (Long k : this.bufferedFootprintXZ.keySet()) {
+            int x = PlatformScanner.unpackX(k);
+            int z = PlatformScanner.unpackZ(k);
+            minX = Math.min(minX, x);
+            maxX = Math.max(maxX, x);
+            minZ = Math.min(minZ, z);
+            maxZ = Math.max(maxZ, z);
+            any = true;
+        }
+        for (Long k : this.platformColumns.keySet()) {
+            int x = PlatformScanner.unpackX(k);
+            int z = PlatformScanner.unpackZ(k);
+            minX = Math.min(minX, x);
+            maxX = Math.max(maxX, x);
+            minZ = Math.min(minZ, z);
+            maxZ = Math.max(maxZ, z);
+            any = true;
+        }
+        return any ? new int[]{minX, maxX, minZ, maxZ} : null;
+    }
+
+    /**
+     * Підсумок зони одним рядком: розміри наборів, висоти площі, дахи, рівний майданчик, мобі й гравці.
+     */
+    public String debugSummary() {
+        Map<Integer, Integer> perLevel = new TreeMap<>();
+        for (Integer y : this.platformColumns.values()) {
+            perLevel.merge(y, 1, Integer::sum);
+        }
+        StringBuilder levels = new StringBuilder();
+        int shown = 0;
+        for (Map.Entry<Integer, Integer> e : perLevel.entrySet()) {
+            if (shown++ >= 8) {
+                levels.append(" ...(ще ").append(perLevel.size() - 8).append(" рівнів)");
+                break;
+            }
+            levels.append(" Y=").append(e.getKey()).append(':').append(e.getValue()).append("кл");
+        }
+        int roofMin = Integer.MAX_VALUE;
+        int roofMax = Integer.MIN_VALUE;
+        for (Integer r : this.bufferedFootprintXZ.values()) {
+            roofMin = Math.min(roofMin, r);
+            roofMax = Math.max(roofMax, r);
+        }
+        int[] b = debugBounds();
+        return "ЗОНА площа=" + this.platformColumns.size() + "кл по рівнях:" + (levels.length() == 0 ? " (порожньо)" : levels.toString())
+                + " | буфер_партиклів=" + this.bufferedFootprintXZ.size() + "кл дах[" + (roofMin == Integer.MAX_VALUE ? "—" : roofMin + ".." + roofMax)
+                + "] | кільце_заборони_старту=" + this.buildExclusionXZ.size() + "кл"
+                + " | межі" + (b == null ? "=порожньо" : " x[" + b[0] + ".." + b[1] + "] z[" + b[2] + ".." + b[3] + "]")
+                + " | рівний_майданчик(7x7/3x3)=" + (this.full7x7Center == null ? "нема" : this.full7x7Center.toShortString())
+                + " | активних_мобів=" + this.activeMobIds.size() + " гравців_у_зоні=" + this.linkedPlayerIds.size()
+                + " | останній_скан_gt=" + (this.lastScanGameTime == Long.MIN_VALUE ? "ніколи" : String.valueOf(this.lastScanGameTime))
+                + " торкались_gt=" + this.lastTouchedGameTime;
+    }
+
+    private String dbgScanLine(Player player, BlockPos standingPos, PlatformScanner.Result result, double attackRange,
+                               double blockRange, double rawReach, double cappedReach, int reachBlocks, long micros) {
+        return "СКАН-ЗОНИ гравець=" + player.getName().getString() + " стоїть_на=" + BuildDebug.p(standingPos)
+                + " (getOnPos()+1; поза=" + BuildDebug.v(player.position()) + ")"
+                + " | параметри_скану: радіус=" + Config.TOWER_ZONE_SCAN_RADIUS.get() + " злиття_розривів=" + Config.TOWER_ZONE_GAP_MERGE_BLOCKS.get()
+                + " | знайдено_цим_сканом=" + result.columns().size() + "кл рівний_майданчик=" + (result.full7x7Center() == null ? "нема" : BuildDebug.p(result.full7x7Center()))
+                + " | reach: атака=" + BuildDebug.f2(attackRange) + " блоки=" + BuildDebug.f2(blockRange) + " сирий(макс+2)=" + BuildDebug.f2(rawReach)
+                + " кеп=" + BuildDebug.f2(cappedReach) + " радіус_буфера=" + reachBlocks + "бл (+" + BUILD_GAP_EXTRA_BLOCKS + " для кільця заборони)"
+                + " | дах_над_гравцем=" + getLocalRoofY(standingPos.getX(), standingPos.getZ())
+                + " | " + debugSummary() + " | скан_зайняв=" + micros + "мкс";
     }
 }

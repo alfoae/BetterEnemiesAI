@@ -5,6 +5,8 @@ import com.example.examplemod.Config;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build.EnemyBreak_N_BuildUtils;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build.PlaceReason;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpAssistGoal;
+import com.example.examplemod.debug.BuildDebug;
+import com.example.examplemod.debug.DebugLog;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Mob;
@@ -51,6 +53,11 @@ public final class MobClutchRecovery {
         // Новий нокбек ПОВЕРХ уже активного клатчу (наприклад друга стріла) - починаємо рахунок
         // спроб заново: логічно, це вже "новий" зліт, а не продовження попереднього падіння.
         PENDING.put(mob, new ClutchState());
+        if (BuildDebug.on()) {
+            BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "НОКБЕК: клатч зареєстровано", () -> "тип=" + mob.getType().getDescriptionId()
+                    + " (УВАГА: клатч НЕ фільтрує тип моба - спрацьовує на будь-якому Mob, і мирних теж) | зараз_на_землі=" + mob.onGround()
+                    + " (якщо на наступному тіку моб ще на землі - запис просто зніметься) | " + BuildDebug.mobBrief(mob));
+        }
     }
 
     @SubscribeEvent
@@ -64,6 +71,12 @@ public final class MobClutchRecovery {
             Mob mob = entry.getKey();
 
             if (!mob.isAlive() || mob.onGround()) {
+                if (BuildDebug.on()) {
+                    final ClutchState dbgState = entry.getValue();
+                    BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ ЗАВЕРШЕНО", () -> (mob.isAlive() ? "моб приземлився (onGround=true)" : "моб зник/помер")
+                            + " | спроб_використано=" + dbgState.attemptsUsed + " ціль_фінальної_спроби_обрана=" + dbgState.fallTargetChosen
+                            + (dbgState.fallTargetChosen ? " (Y=" + dbgState.fallTargetY + ")" : "") + " | " + BuildDebug.mobBrief(mob));
+                }
                 it.remove(); // приземлився (сам, чи вдалим клатчем) або зник - більше не актуально
                 continue;
             }
@@ -110,12 +123,33 @@ public final class MobClutchRecovery {
     private static void attemptQuickSave(Mob mob, ServerLevel level, ClutchState state, double chance) {
         state.attemptsUsed++;
         BlockPos spot = EnemyBreak_N_BuildUtils.floorCellToFill(level, mob);
-        if (spot == null) return; // v19: опора вже є (моб щойно відірвався від меду/піску душ/плити)
+        if (spot == null) {
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ-СПРОБА#" + state.attemptsUsed + " ПРОПУЩЕНО", () -> "floorCellToFill=null: опора вже є "
+                        + "(моб щойно відірвався від меду/піску душ/плити) | " + BuildDebug.mobBrief(mob));
+            }
+            return; // v19: опора вже є (моб щойно відірвався від меду/піску душ/плити)
+        }
         // Геометрично нема до чого приліпити - не рахуємо навіть шанс (placeBlock і сам це
         // перевірить, але тут важливо саме НЕ витратити шанс на завідомо неможливу спробу).
-        if (!EnemyBreak_N_BuildUtils.hasAdjacentSolid(level, spot)) return;
-        if (mob.getRandom().nextDouble() < chance) {
-            EnemyBreak_N_BuildUtils.placeBlock(level, spot, mob, PlaceReason.CLUTCH);
+        if (!EnemyBreak_N_BuildUtils.hasAdjacentSolid(level, spot)) {
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ-СПРОБА#" + state.attemptsUsed + " ПРОПУЩЕНО", () -> "клітинка " + BuildDebug.p(spot)
+                        + " без суміжної опори (нема до чого приліпити) | сусіди: " + BuildDebug.adj(level, spot) + " | " + BuildDebug.mobBrief(mob));
+            }
+            return;
+        }
+        double roll = mob.getRandom().nextDouble();
+        boolean placedQuick = false;
+        if (roll < chance) {
+            placedQuick = EnemyBreak_N_BuildUtils.placeBlock(level, spot, mob, PlaceReason.CLUTCH);
+        }
+        if (BuildDebug.on()) {
+            final boolean dbgPlaced = placedQuick;
+            BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ-СПРОБА#" + state.attemptsUsed, () -> "кидок=" + BuildDebug.f(roll) + " шанс=" + chance + " -> "
+                    + (roll < chance ? "ВИПАВ (ставлю блок " + BuildDebug.p(spot) + "): поставлено=" + dbgPlaced
+                    + (dbgPlaced ? "" : " (темп/гейт/хітбокс/видимість - див. [PLACE] ВІДМОВА)") : "НЕ випав")
+                    + " | " + BuildDebug.mobBrief(mob));
         }
     }
 
@@ -131,18 +165,45 @@ public final class MobClutchRecovery {
         state.fallTargetChosen = true;
         if (availableDrop <= 0) {
             state.fallTargetY = currentY; // вже практично на землі - фінальна спроба наступного тіку
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ: ВИБІР-ВИСОТИ-ФІНАЛУ", () -> "поточна_Y=" + currentY + " земля_під=" + groundStandY
+                        + " запас_висоти=" + availableDrop + " <= 0 -> фінальна спроба вже на наступному тіку (fallTargetY=" + currentY + ")");
+            }
             return;
         }
         int randomDrop = 1 + mob.getRandom().nextInt(availableDrop); // від 1 до всього запасу висоти
         state.fallTargetY = currentY - randomDrop;
+        if (BuildDebug.on()) {
+            BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ: ВИБІР-ВИСОТИ-ФІНАЛУ", () -> "поточна_Y=" + currentY + " земля_під(Y стояння)=" + groundStandY
+                    + " запас_висоти=" + availableDrop + " випадкове_падіння=" + randomDrop + " -> фінальна спроба коли Y <= " + state.fallTargetY);
+        }
     }
 
     private static void attemptFinalSave(Mob mob, ServerLevel level, double chance) {
         BlockPos spot = EnemyBreak_N_BuildUtils.floorCellToFill(level, mob);
-        if (spot == null) return; // v19: опора вже є
-        if (!EnemyBreak_N_BuildUtils.hasAdjacentSolid(level, spot)) return; // нема до чого приліпити - падає до кінця
-        if (mob.getRandom().nextDouble() < chance) {
-            EnemyBreak_N_BuildUtils.placeBlock(level, spot, mob, PlaceReason.CLUTCH);
+        if (spot == null) {
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ-ФІНАЛ ПРОПУЩЕНО", () -> "floorCellToFill=null: опора вже є | " + BuildDebug.mobBrief(mob));
+            }
+            return; // v19: опора вже є
+        }
+        if (!EnemyBreak_N_BuildUtils.hasAdjacentSolid(level, spot)) {
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ-ФІНАЛ ПРОПУЩЕНО", () -> "клітинка " + BuildDebug.p(spot)
+                        + " без суміжної опори - падає до кінця | сусіди: " + BuildDebug.adj(level, spot) + " | " + BuildDebug.mobBrief(mob));
+            }
+            return; // нема до чого приліпити - падає до кінця
+        }
+        double finalRoll = mob.getRandom().nextDouble();
+        boolean placedFinal = false;
+        if (finalRoll < chance) {
+            placedFinal = EnemyBreak_N_BuildUtils.placeBlock(level, spot, mob, PlaceReason.CLUTCH);
+        }
+        if (BuildDebug.on()) {
+            final boolean dbgPlaced = placedFinal;
+            BuildDebug.event(DebugLog.Cat.CLUTCH, mob, "КЛАТЧ-ФІНАЛ", () -> "кидок=" + BuildDebug.f(finalRoll) + " шанс=" + chance + " -> "
+                    + (finalRoll < chance ? "ВИПАВ (ставлю блок " + BuildDebug.p(spot) + "): поставлено=" + dbgPlaced
+                    + (dbgPlaced ? "" : " (темп/гейт/хітбокс/видимість - див. [PLACE] ВІДМОВА)") : "НЕ випав") + " | " + BuildDebug.mobBrief(mob));
         }
     }
 

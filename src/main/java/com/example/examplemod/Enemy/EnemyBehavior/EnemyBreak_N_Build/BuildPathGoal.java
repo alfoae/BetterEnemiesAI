@@ -2,6 +2,8 @@ package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyBehavior;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.Run_N_JumpUtils;
+import com.example.examplemod.debug.BuildDebug;
+import com.example.examplemod.debug.BuildGoalDebug;
 import com.example.examplemod.debug.DebugLog;
 import com.example.examplemod.debug.MobDebug;
 import net.minecraft.core.BlockPos;
@@ -12,6 +14,8 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * навігація заблокована, але причина НЕ суцільна стіна (це {@link DigThroughWallsGoal}), а
@@ -32,7 +36,7 @@ import java.util.EnumSet;
  * крок — суцільний блок (стіна), тут {@code canUse()} поверне false (це не яма і не підйом),
  * і копання само візьме на себе. Явної координації між двома Goal-ами не потрібно.
  */
-public class BuildPathGoal extends Goal {
+public class BuildPathGoal extends Goal implements BuildGoalDebug {
 
     private static final int RETARGET_INTERVAL_TICKS = 40;
     private static final int STUCK_CHECK_INTERVAL_TICKS = 20;
@@ -49,6 +53,11 @@ public class BuildPathGoal extends Goal {
     private int stuckCheckTimer;
     private int actionCooldown;
 
+    // v30 DEBUG: поля лише для дебаг-логу, на логіку цілі НЕ впливають.
+    private String dbgWhy = "";          // причина останнього результату canUse()
+    private String dbgStopWhy = "";      // причина останнього canContinueToUse()==false
+    private int dbgStopTick = -1;        // tickCount моба, коли canContinueToUse() востаннє повернув false
+
     public BuildPathGoal(Mob mob) {
         this.mob = mob;
         this.setFlags(EnumSet.of(Goal.Flag.MOVE, Goal.Flag.LOOK, Goal.Flag.JUMP));
@@ -63,11 +72,32 @@ public class BuildPathGoal extends Goal {
 
     @Override
     public boolean canUse() {
-        if (!EnemyBreak_N_BuildUtils.canOperate(this.mob)) return false;
-        if (!(this.mob.level() instanceof ServerLevel level)) return false;
+        boolean result = canUseInner();
+        if (BuildDebug.on()) {
+            BuildDebug.goalCanUse(this.mob, "BuildPathGoal", result, this.dbgWhy);
+        }
+        return result;
+    }
+
+    // v30: колишнє тіло canUse() без змін логіки; додано лише запис причини (dbgWhy) для дебаг-логу.
+    private boolean canUseInner() {
+        if (!EnemyBreak_N_BuildUtils.canOperate(this.mob)) {
+            this.dbgWhy = "canOperate=false";
+            return false;
+        }
+        if (!(this.mob.level() instanceof ServerLevel level)) {
+            this.dbgWhy = "світ не серверний";
+            return false;
+        }
         Vec3 chasePos = PursuitEnemyBehavior.getChasePosition(this.mob);
-        if (chasePos == null) return false;
-        if (!EnemyBreak_N_BuildUtils.isPathBlocked(this.mob, chasePos)) return false;
+        if (chasePos == null) {
+            this.dbgWhy = "chasePos=null";
+            return false;
+        }
+        if (!EnemyBreak_N_BuildUtils.isPathBlocked(this.mob, chasePos)) {
+            this.dbgWhy = "isPathBlocked=false";
+            return false;
+        }
 
         BlockPos target = EnemyBreak_N_BuildUtils.findNearestOpenArea(this.mob, level, chasePos);
         boolean climb = needsClimb(target);
@@ -77,6 +107,9 @@ public class BuildPathGoal extends Goal {
         // пріоритету). GOING_TO_LAST_SEEN/SEARCHING лишаються тут: "як можна швидше, ігноруючи
         // всю логіку зони" - саме так, як просив користувач.
         if (climb && PursuitEnemyBehavior.isLiveChasing(this.mob)) {
+            if (BuildDebug.on()) {
+                this.dbgWhy = "needsClimb=true і гравець ЖИВИЙ (CHASING) -> підйом віддано TowerClimbGoal (пріоритет 2) | ціль_площі=" + BuildDebug.p(target);
+            }
             return false;
         }
 
@@ -89,17 +122,40 @@ public class BuildPathGoal extends Goal {
                     + " needsClimb=" + climb + " needsBridge=" + bridge
                     + " -> canUse=" + (climb || bridge));
         }
+        if (BuildDebug.on()) {
+            this.dbgWhy = "isPathBlocked=true ціль_площі=" + BuildDebug.p(target) + " needsClimb=" + climb + " needsBridge=" + bridge
+                    + " (підйом ТУТ лише для GOING_TO_LAST_SEEN; міст - коли під наступним кроком нема isSolid())";
+        }
         return climb || bridge;
     }
 
     @Override
     public boolean canContinueToUse() {
-        if (!EnemyBreak_N_BuildUtils.canOperate(this.mob)) return false;
-        if (this.buildTarget == null) return false;
+        boolean result = canContinueInner();
+        if (!result) {
+            this.dbgStopTick = this.mob.tickCount;
+        }
+        return result;
+    }
+
+    // v30: колишнє тіло canContinueToUse() без змін логіки; додано лише запис причини зупинки (dbgStopWhy).
+    private boolean canContinueInner() {
+        if (!EnemyBreak_N_BuildUtils.canOperate(this.mob)) {
+            this.dbgStopWhy = "canOperate=false (терраформінг вимкнено / mobGriefing=false / не переслідує / SEARCHING)";
+            return false;
+        }
+        if (this.buildTarget == null) {
+            this.dbgStopWhy = "buildTarget=null (скинуто в tick(): шлях розблоковано, моб дійшов або chasePos=null)";
+            return false;
+        }
         // Те саме правило, що й у canUse(): якщо мобу знадобився підйом і при цьому вже жива
         // (не GTLS/SEARCHING) ціль - це тепер територія TowerClimbGoal, віддаємо чергу чистим
         // stop()-ом, а не тягнемо на собі до кінця підйому.
-        return !needsClimb(this.buildTarget) || !PursuitEnemyBehavior.isLiveChasing(this.mob);
+        boolean stay = !needsClimb(this.buildTarget) || !PursuitEnemyBehavior.isLiveChasing(this.mob);
+        if (!stay) {
+            this.dbgStopWhy = "підйом до ЖИВОГО гравця -> віддаю чергу TowerClimbGoal | buildTarget=" + this.buildTarget;
+        }
+        return stay;
     }
 
     @Override
@@ -109,11 +165,20 @@ public class BuildPathGoal extends Goal {
         this.actionCooldown = 0;
         // ТИМЧАСОВИЙ DEBUG
         EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] START моб=" + this.mob.blockPosition());
+        this.dbgStopWhy = "";
+        this.dbgStopTick = -1;
+        if (BuildDebug.on()) {
+            BuildDebug.goalStart(this.mob, "BuildPathGoal", () -> "чому_canUse=" + this.dbgWhy + " | " + BuildDebug.mobBrief(this.mob));
+        }
     }
 
     @Override
     public void stop() {
         // ТИМЧАСОВИЙ DEBUG: лог ДО обнулення buildTarget, інакше в повідомленні буде null.
+        if (BuildDebug.on()) {
+            BuildDebug.goalStop(this.mob, "BuildPathGoal", debugStopWhy(), () -> "buildTarget=" + BuildDebug.p(this.buildTarget) + " | "
+                    + BuildDebug.mobBrief(this.mob));
+        }
         EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] STOP. Був target=" + this.buildTarget
                 + " моб=" + this.mob.blockPosition());
         this.buildTarget = null;
@@ -133,6 +198,10 @@ public class BuildPathGoal extends Goal {
 
         Vec3 chasePos = PursuitEnemyBehavior.getChasePosition(this.mob);
         if (chasePos == null) {
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "СКИДАННЯ(chasePos=null)", () -> "buildTarget=" + BuildDebug.p(this.buildTarget)
+                        + " -> null; ціль зупиниться на наступній перевірці canContinueToUse");
+            }
             this.buildTarget = null;
             return;
         }
@@ -141,6 +210,13 @@ public class BuildPathGoal extends Goal {
             BlockPos oldTarget = this.buildTarget; // ТИМЧАСОВИЙ DEBUG
             this.buildTarget = EnemyBreak_N_BuildUtils.findNearestOpenArea(this.mob, level, chasePos);
             this.retargetTimer = RETARGET_INTERVAL_TICKS;
+            if (BuildDebug.on()) {
+                final BlockPos dbgOld = oldTarget;
+                BuildDebug.change(DebugLog.Cat.BUILD, this.mob, "retarget", String.valueOf(this.buildTarget.asLong()), RETARGET_INTERVAL_TICKS, () ->
+                        "РЕТАРГЕТ buildTarget " + BuildDebug.p(dbgOld) + " -> " + BuildDebug.p(this.buildTarget) + " (findNearestOpenArea від chasePos="
+                                + BuildDebug.v(chasePos) + ", інтервал " + RETARGET_INTERVAL_TICKS + "т) | ноги=" + BuildDebug.p(EnemyBreak_N_BuildUtils.feetCell(this.mob))
+                                + " Δy(ціль-ноги)=" + (this.buildTarget.getY() - EnemyBreak_N_BuildUtils.feetCell(this.mob).getY()));
+            }
             // ТИМЧАСОВИЙ DEBUG: показує СТАРУ і НОВУ ціль поруч - якщо вони сильно "стрибають"
             // між ретаргетами (замість поступового наближення), це і є ефект "то туди, то назад".
             if (oldTarget != null && !oldTarget.equals(this.buildTarget)) {
@@ -155,6 +231,10 @@ public class BuildPathGoal extends Goal {
                 // ТИМЧАСОВИЙ DEBUG
                 EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] СКИДАННЯ (stuckCheck): "
                         + "шлях більше не заблокований. target=" + this.buildTarget);
+                if (BuildDebug.on()) {
+                    BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "СКИДАННЯ(stuckCheck)", () -> "isPathBlocked=false: шлях більше не заблокований (будівництво вдалось або "
+                            + "з'явився обхід/паркур) | buildTarget=" + BuildDebug.p(this.buildTarget) + " | " + EnemyBreak_N_BuildUtils.debugTrackers(this.mob));
+                }
                 this.buildTarget = null;
                 return;
             }
@@ -166,6 +246,10 @@ public class BuildPathGoal extends Goal {
             // "добіг до найближчої точки, миттєво вирішив що прийшов, і все скинулось".
             EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] СКИДАННЯ (arrived): "
                     + "моб=" + this.mob.blockPosition() + " target=" + this.buildTarget);
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "СКИДАННЯ(arrived)", () -> "ноги=" + BuildDebug.p(EnemyBreak_N_BuildUtils.feetCell(this.mob))
+                        + " у межах " + ARRIVED_DIST_SQ + " (відстань²) від buildTarget=" + BuildDebug.p(this.buildTarget) + " і шлях більше не заблокований");
+            }
             this.buildTarget = null;
             return;
         }
@@ -194,14 +278,28 @@ public class BuildPathGoal extends Goal {
         // (підйом) - як і було; міст - лише коли моб щойно зійшов з краю й падає (не летить угору); під час паркур-стрибка
         // - ніколи (див. EnemyBreak_N_BuildUtils.allowAirborneFloor / placementVeto).
         boolean pillaring = needsClimb(this.buildTarget);
-        if (EnemyBreak_N_BuildUtils.allowAirborneFloor(this.mob, pillaring)) {
+        boolean allowFloor = EnemyBreak_N_BuildUtils.allowAirborneFloor(this.mob, pillaring);
+        if (allowFloor) {
             // v19: null - опора вже є (моб щойно відірвався від меду/піску душ/плити: їхня клітинка і є опорою);
             // раніше тут брали blockPosition().below() і ставили блок ПІД медом.
             BlockPos below = EnemyBreak_N_BuildUtils.floorCellToFill(level, this.mob);
+            boolean placedFloor = false;
             if (below != null) {
-                EnemyBreak_N_BuildUtils.placeBlock(level, below, this.mob,
+                placedFloor = EnemyBreak_N_BuildUtils.placeBlock(level, below, this.mob,
                         pillaring ? PlaceReason.PILLAR_FLOOR : PlaceReason.EDGE_CATCH);
             }
+            if (BuildDebug.on() && !this.mob.onGround()) {
+                final BlockPos dbgBelow = below;
+                final boolean dbgPlaced = placedFloor;
+                BuildDebug.change(DebugLog.Cat.BUILD, this.mob, "air-floor", (dbgBelow == null ? "—" : String.valueOf(dbgBelow.asLong())) + "|" + dbgPlaced, 10, () ->
+                        "ПІДЛОГА-У-ПОВІТРІ дозволено (pillaring=" + pillaring + ") клітинка_під_ногами_для_заповнення="
+                                + (dbgBelow == null ? "нема - опора вже є" : BuildDebug.cell(level, dbgBelow) + " -> спроба "
+                                + (pillaring ? "PILLAR_FLOOR" : "EDGE_CATCH") + "=" + dbgPlaced) + " | " + BuildDebug.mobBrief(this.mob));
+            }
+        } else if (BuildDebug.on() && !this.mob.onGround()) {
+            BuildDebug.change(DebugLog.Cat.BUILD, this.mob, "air-floor", "заборонено", 20, () ->
+                    "ПІДЛОГА-У-ПОВІТРІ ЗАБОРОНЕНО allowAirborneFloor=false (pillaring=" + pillaring + ") | паркур: активний="
+                            + com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpAssistGoal.isActive(this.mob) + " | " + BuildDebug.mobBrief(this.mob));
         }
 
         if (needsClimb(this.buildTarget)) {
@@ -237,6 +335,12 @@ public class BuildPathGoal extends Goal {
         BlockPos step = EnemyBreak_N_BuildUtils.nextHorizontalStep(this.mob, target);
         if (EnemyBreak_N_BuildUtils.isBreakable(level, step)) return false; // стіна - не наша справа
         boolean result = !level.getBlockState(step.below()).isSolid();
+        if (BuildDebug.on()) {
+            BuildDebug.change(DebugLog.Cat.BUILD, this.mob, "needsBridge", step.asLong() + "|" + result, 40, () ->
+                    "НЕОБХІДНІСТЬ-МОСТУ ціль=" + BuildDebug.p(target) + " наступний_горизонтальний_крок=" + BuildDebug.p(step) + " -> " + (result
+                            ? "ТАК (під кроком isSolid()=false: " + BuildDebug.cell(level, step.below()) + ")" : "НІ (під кроком isSolid()=true)")
+                            + " | " + MobDebug.supportReport(level, step, this.mob.getBbWidth()));
+        }
         // ДЕБАГ: чому саме "міст потрібен / не потрібен". Рішення тут ґрунтується на legacy isSolid() блока під
         // кроком, а не на реальній геометрії опори - у логу видно обидва, щоб зловити розбіжність (люки!).
         if (DebugLog.on(DebugLog.Cat.BUILD)) {
@@ -258,6 +362,10 @@ public class BuildPathGoal extends Goal {
         // інакше стрибок все одно вдариться об стелю і нічого не дасть.
         if (EnemyBreak_N_BuildUtils.isBreakable(level, overhead)) {
             EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] climb: ламаю стелю " + overhead); // DEBUG
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "ПІДЙОМ: ЛАМАЮ-СТЕЛЮ", () -> "overhead=" + BuildDebug.cell(level, overhead) + " ноги="
+                        + BuildDebug.p(feet) + " | " + BuildDebug.mobBrief(this.mob));
+            }
             EnemyBreak_N_BuildUtils.breakBlock(level, overhead, this.mob);
             return;
         }
@@ -267,6 +375,10 @@ public class BuildPathGoal extends Goal {
         // getJumpControl().jump() посеред польоту нічого не змінює).
         if (this.mob.onGround()) {
             EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] climb: стрибок з " + feet); // DEBUG
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "ПІДЙОМ: СТРИБОК", () -> "з ноги=" + BuildDebug.p(feet) + " buildTarget=" + BuildDebug.p(this.buildTarget)
+                        + " | " + BuildDebug.mobBrief(this.mob));
+            }
             com.example.examplemod.debug.HopAudit.noteJumpRequest(this.mob, "BuildPathGoal.climb");
             this.mob.getJumpControl().jump();
         }
@@ -290,7 +402,12 @@ public class BuildPathGoal extends Goal {
             if (!level.getBlockState(under).isSolid() && EnemyBreak_N_BuildUtils.hasAdjacentSolid(level, under)) {
                 EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] bridge: моб за краєм опори, спершу блок під ним "
                         + under + " (крок " + step + " не має суміжної опори)"); // DEBUG
-                EnemyBreak_N_BuildUtils.placeBlock(level, under, this.mob, PlaceReason.BRIDGE_UNDER_MOB);
+                boolean placedUnder = EnemyBreak_N_BuildUtils.placeBlock(level, under, this.mob, PlaceReason.BRIDGE_UNDER_MOB);
+                if (BuildDebug.on()) {
+                    BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "МІСТ: БЛОК-ПІД-МОБОМ", () -> "моб за краєм опори: крок " + BuildDebug.p(step)
+                            + " не має суміжної опори -> спершу блок під клітиною моба " + BuildDebug.cell(level, under) + " поставлено=" + placedUnder
+                            + " | " + BuildDebug.mobBrief(this.mob));
+                }
                 return;
             }
         }
@@ -305,7 +422,12 @@ public class BuildPathGoal extends Goal {
         if (place) {
             EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] bridge: ставлю блок " + stepBelow
                     + " (крок " + step + ")"); // DEBUG
-            EnemyBreak_N_BuildUtils.placeBlock(level, stepBelow, this.mob, PlaceReason.BRIDGE_STEP);
+            boolean placedStep = EnemyBreak_N_BuildUtils.placeBlock(level, stepBelow, this.mob, PlaceReason.BRIDGE_STEP);
+            if (BuildDebug.on()) {
+                BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "МІСТ: КРОК", () -> "наступний_крок=" + BuildDebug.p(step) + " блок_під_ним=" + BuildDebug.cell(level, stepBelow)
+                        + " -> спроба BRIDGE_STEP=" + placedStep + (placedStep ? "" : " (див. [PLACE] ВІДМОВА)") + " | buildTarget=" + BuildDebug.p(this.buildTarget)
+                        + " | " + BuildDebug.mobBrief(this.mob));
+            }
         }
     }
 
@@ -315,5 +437,31 @@ public class BuildPathGoal extends Goal {
     public String debugState() {
         return "buildTarget=" + this.buildTarget + " retargetTimer=" + this.retargetTimer
                 + " stuckCheckTimer=" + this.stuckCheckTimer + " actionCooldown=" + this.actionCooldown;
+    }
+
+    // v30 DEBUG: контракт BuildGoalDebug (лише читання полів).
+
+    @Override
+    public Map<String, String> debugStable() {
+        Map<String, String> m = new LinkedHashMap<>();
+        m.put("buildTarget", BuildDebug.p(this.buildTarget));
+        return m;
+    }
+
+    @Override
+    public String debugVolatile() {
+        return debugState();
+    }
+
+    @Override
+    public String debugStopWhy() {
+        return this.dbgStopTick < 0 ? "" : this.dbgStopWhy + "@" + this.dbgStopTick;
+    }
+
+    @Override
+    public Map<String, BlockPos> debugPoints() {
+        Map<String, BlockPos> m = new LinkedHashMap<>();
+        if (this.buildTarget != null) m.put("target", this.buildTarget);
+        return m;
     }
 }

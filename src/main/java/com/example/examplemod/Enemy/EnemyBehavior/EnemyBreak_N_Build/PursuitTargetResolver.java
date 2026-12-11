@@ -1,5 +1,6 @@
 package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 
+import com.example.examplemod.debug.BuildDebug;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Mob;
@@ -49,19 +50,42 @@ public final class PursuitTargetResolver {
         if (player.onGround()) {
             BlockPos target = player.getOnPos().above();
             LAST_GROUNDED.put(mob, new Grounded(target, player.getId(), mob.tickCount));
+            if (BuildDebug.on()) {
+                dbgTarget(mob, player, "ГРАВЕЦЬ-НА-ЗЕМЛІ: getOnPos()+1", target, "");
+            }
             return target;
         }
         BlockPos support = supportBelow(player);
         if (support != null) {
             BlockPos target = support.above();
             LAST_GROUNDED.put(mob, new Grounded(target, player.getId(), mob.tickCount));
+            if (BuildDebug.on()) {
+                dbgTarget(mob, player, "ГРАВЕЦЬ-У-ПОВІТРІ: блок опори під хітбоксом +1", target, "опора=" + BuildDebug.p(support));
+            }
             return target;
         }
         Grounded last = LAST_GROUNDED.get(mob);
         if (last != null && last.playerId() == player.getId() && mob.tickCount - last.tick() <= HOLD_TICKS) {
+            if (BuildDebug.on()) {
+                dbgTarget(mob, player, "ГРАВЕЦЬ-У-ПОВІТРІ: утримую останню землю (HOLD)", last.pos(),
+                        "вік=" + (mob.tickCount - last.tick()) + "т з " + HOLD_TICKS);
+            }
             return last.pos();
         }
-        return player.getOnPos().above();
+        BlockPos fallback = player.getOnPos().above();
+        if (BuildDebug.on()) {
+            dbgTarget(mob, player, "ГРАВЕЦЬ-У-ПОВІТРІ: опори нема й HOLD минув -> getOnPos()+1 за центром (може бути над прірвою!)",
+                    fallback, last == null ? "останньої землі нема" : "остання земля застаріла на " + (mob.tickCount - last.tick()) + "т");
+        }
+        return fallback;
+    }
+
+    /**
+     * v30 DEBUG: лише читання; пише гілку вибору цілі шляху й стан гравця (за зміною гілки/цілі).
+     */
+    private static void dbgTarget(Mob mob, Player player, String branch, BlockPos target, String extra) {
+        BuildDebug.target(mob, branch, target, () -> "гравець=" + BuildDebug.v(player.position()) + " на_землі=" + player.onGround()
+                + " v=" + BuildDebug.v(player.getDeltaMovement()) + " | " + extra);
     }
 
     /**

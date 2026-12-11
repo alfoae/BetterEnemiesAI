@@ -1,6 +1,8 @@
 package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 
 import com.example.examplemod.BetterEnemiesAI;
+import com.example.examplemod.debug.BuildDebug;
+import com.example.examplemod.debug.DebugLog;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
@@ -38,6 +40,12 @@ public final class PlacedHazardEvents {
         if (face == null) return;
 
         BlockPos target = event.getPos().relative(face);
+        if (BuildDebug.on()) {
+            BuildDebug.log(DebugLog.Cat.HAZARD, "ПКМ-ПРЕДМЕТОМ-ХАЗАРДУ", () -> "гравець=" + player.getName().getString() + " предмет=" + held.getItem().getDescriptionId()
+                    + " клікнув блок=" + BuildDebug.p(event.getPos()) + " грань=" + face + " -> позначаю клітинку " + BuildDebug.p(target)
+                    + " (ПРИПУЩЕННЯ: хазард з'явиться саме тут; якщо клікнутий блок замінюваний, фактична клітинка інша - перевіряється пізніше, "
+                    + "перекриття лише якщо там справді вогонь/джерело)");
+        }
         PlacedHazardRegistry.markPlayerPlaced(level, target, level.getGameTime());
     }
 
