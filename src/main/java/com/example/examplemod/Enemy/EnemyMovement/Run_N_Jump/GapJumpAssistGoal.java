@@ -226,6 +226,23 @@ public class GapJumpAssistGoal extends Goal {
     /** Прогноз помилки приземлення в момент відриву (для порівняння з фактичною в лозі); NaN - прогнозу нема. */
     private double launchPredictedError = Double.NaN;
     /**
+     * v31: приземлення нижче за рівень landing більше ніж на стільки блоків = фактичний промах (моб упав у провалля).
+     */
+    private static final double MISS_BELOW_LANDING = 1.0;
+    /**
+     * v31: скільки скасувань стрибка поспіль терпимо для одного моба в межах {@link #VETO_WINDOW_TICKS}, перш ніж дозволити стрибок
+     * як раніше. Захист від зациклення: якщо ребро якимось шляхом знову потрапляє в граф (напр. нестандартна опора, якої пам'ять
+     * невдач не охоплює), моб не повинен вічно стояти на краю.
+     */
+    private static final int VETO_BUDGET = 3;
+    private static final long VETO_WINDOW_TICKS = 400L;
+    private static final java.util.Map<Mob, long[]> VETO_LOG = new java.util.WeakHashMap<>();
+    /**
+     * v31: запобіжник скасував відрив цього сегмента ({@link #vetoLaunch}): стрибка не було, тож {@link #stop} не позначає ціль
+     * "щойно активною" - інакше будівництво (вежа) зайвий кулдаун вважало б, що паркур триває.
+     */
+    private boolean launchVetoed;
+    /**
      * v21 (дебаг [FALL]): прогноз падіння/шкоди цього сегмента (null - не спуск) і знімки для порівняння прогнозу з фактом.
      */
     private FallDebug.Prediction fallPrediction;
@@ -392,6 +409,7 @@ public class GapJumpAssistGoal extends Goal {
     @Override
     public void start() {
         this.done = false;
+        this.launchVetoed = false;
         this.chainCount = 0;
 
         // 1. ACTIVE_MOBS: PursuitEnemyMeleeBehavior.shouldYieldToGapJump() читає isActive().
@@ -711,6 +729,17 @@ public class GapJumpAssistGoal extends Goal {
                             + " | speed=" + String.format("%.3f",
                             this.mob.getDeltaMovement().horizontalDistance())
             );
+            // v31: ФАКТИЧНИЙ ПРОМАХ рівного/висхідного стрибка: приземлився щонайменше на блок нижче за рівень landing (упав у провалля) -
+            // ребро йде в пам'ять невдач, щоб граф не планував той самий стрибок знову (лог: тричі поспіль той самий стрибок із вежі).
+            if (this.jumpCommandIssued && !this.segNoJump && this.segDeltaY >= -0.5
+                    && this.mob.getY() < this.jump.landing().y - MISS_BELOW_LANDING) {
+                Vec3 miss = this.jump.landing();
+                if (JumpFailureMemory.note(this.mob, this.jump.edge(), BlockPos.containing(miss.x, miss.y, miss.z))) {
+                    jumpLog("[DEBUG GAP JUMP] ПРОМАХ: моб приземлився на " + String.format("%.2f", miss.y - this.mob.getY())
+                            + " бл нижче за рівень landing - ребро " + this.jump.edge() + " -> " + BlockPos.containing(miss.x, miss.y, miss.z)
+                            + " занесено в пам'ять невдач на " + Config.JUMP_FAILURE_MEMORY_TICKS.get() + " тіків");
+                }
+            }
             FallDebug.Prediction predicted = this.fallPrediction;
             if (this.zone != null) {
                 // v27: «запланована точка» для лога [FALL] - найближча до моба точка зони (а не клітинка спуску): відхилення мале, якщо сів у зоні
@@ -1039,6 +1068,70 @@ public class GapJumpAssistGoal extends Goal {
     }
 
     /**
+     * v31: запобіжник перед відривом. Власна модель ({@link GapJumpPhysics#predict}) і раніше передбачала недоліт (лог: -1.83, -1.90,
+     * -1.58 бл у трьох стрибках із вежі, швидкість перед відривом 0.01-0.26 при сталому бігу 0.43), але прогноз лише писався в лог, і
+     * моб стрибав та падав на 10 блоків. Тепер для РІВНИХ і ВИСХІДНИХ стрибків (недоліт = падіння в провалля), якщо прогноз гірший за
+     * {@code -jumpUndershootVeto} бл, відрив скасовується: ребро (край -> приземлення) йде в {@link JumpFailureMemory}, моб стоїть на
+     * краю, навігація скидається, шлях перераховується вже без цього ребра ({@code GapJumpNodeEvaluator.tryRay}).
+     * <p>
+     * Не діє для спусків (там "недоліт" - це просто нижча платформа), для стрибків на 1 клітинку, коли пам'ять невдач вимкнена (інакше
+     * граф знову дав би те саме ребро й скасування зациклилось) і коли для цього моба вичерпано {@link #VETO_BUDGET} скасувань поспіль.
+     *
+     * @return true, якщо стрибок скасовано (ціль завершується)
+     */
+    private boolean vetoLaunch(double along, double speedAlong, double setpoint, GapJumpPhysics.Geometry geometry) {
+        double veto = Config.JUMP_UNDERSHOOT_VETO.get();
+        if (veto <= 0.0 || !JumpFailureMemory.enabled() || this.segDeltaY < -0.5 || this.jump.gapBlocks() < 2) {
+            return false;
+        }
+        double nominal = GapJumpPhysics.MAX_AIR_ACCEL * GapJumpPhysics.NOMINAL_AIR_FRACTION;
+        GapJumpPhysics.Geometry forecast = new GapJumpPhysics.Geometry(
+                geometry.front(), geometry.lose(), geometry.length(), geometry.deltaY(), this.runBoost, geometry.noJump());
+        GapJumpPhysics.Prediction prediction = GapJumpPhysics.predict(
+                along, speedAlong, setpoint, this.takeoff, forecast, nominal);
+        if (prediction == null) {
+            return false;
+        }
+        double error = prediction.touchdown() - geometry.length();
+        if (!(error < -veto)) {
+            return false;
+        }
+        long now = this.mob.level().getGameTime();
+        long[] log = VETO_LOG.computeIfAbsent(this.mob, m -> new long[]{0L, now});
+        if (now - log[1] > VETO_WINDOW_TICKS) {
+            log[0] = 0L;
+            log[1] = now;
+        }
+        if (log[0] >= VETO_BUDGET) {
+            jumpLog("[DEBUG GAP JUMP] ЗАПОБІЖНИК НЕ СПРАЦЮВАВ: прогноз недольоту " + String.format("%+.3f", error) + " бл гірший за поріг -"
+                    + String.format("%.2f", veto) + ", але вже було " + log[0] + " скасування(нь) за " + VETO_WINDOW_TICKS
+                    + " тіків - стрибаємо як раніше, щоб моб не застряг на краю");
+            return false;
+        }
+        Vec3 land = this.jump.landing();
+        BlockPos landingCell = BlockPos.containing(land.x, land.y, land.z);
+        JumpFailureMemory.note(this.mob, this.jump.edge(), landingCell);
+        log[0]++;
+        jumpLog("[DEBUG GAP JUMP] ЗАПОБІЖНИК: СТРИБОК СКАСОВАНО до відриву"
+                + " | pos=" + formatVec(this.mob.position())
+                + " | edge=" + this.jump.edge()
+                + " | landing=" + formatVec(land)
+                + " | швидкість до відриву=" + String.format("%.3f", speedAlong)
+                + " | along=" + String.format("%+.3f", along) + " (край блока = +" + String.format("%.3f", geometry.front()) + ")"
+                + " | довжина стрибка=" + String.format("%.3f", geometry.length())
+                + " | прогноз помилки приземлення=" + String.format("%+.3f", error)
+                + " (поріг -" + String.format("%.2f", veto) + ")"
+                + " | ребро занесено в пам'ять невдач на " + Config.JUMP_FAILURE_MEMORY_TICKS.get() + " тіків, шлях буде перераховано");
+        this.launchVetoed = true;
+        this.done = true;
+        this.mob.setSprinting(false);
+        this.mob.getMoveControl().setWantedPosition(this.mob.getX(), this.mob.getY(), this.mob.getZ(), 0.0);
+        this.mob.getNavigation().stop();
+        com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build.EnemyBreak_N_BuildUtils.requestFreshPath(this.mob);
+        return true;
+    }
+
+    /**
      * Відрив - ПРИРОДНИЙ, як у гравця: «натискаємо пробіл» ({@code jumpControl.jump()}) зі ввімкненим спринтом. Далі все
      * робить ваніль: {@code jumpFromGround()} дає підйом {@code 0.42 * jumpFactor} і поштовх спринту +0.2 уздовж
      * погляду, а горизонтальна швидкість - та, з якою моб добіг (її задала уставка розбігу, див. tick()). Ця функція
@@ -1051,6 +1144,10 @@ public class GapJumpAssistGoal extends Goal {
      */
     private void launch(Vec3 landing, double along, double across, double speedAlong, double front,
                         double setpoint, GapJumpPhysics.Geometry geometry) {
+        // v31: ЗАПОБІЖНИК - ДО будь-яких побічних ефектів відриву (поворот, спринт, ціль MoveControl "на 2 блоки вперед").
+        if (!this.jumpFired && !this.segNoJump && vetoLaunch(along, speedAlong, setpoint, geometry)) {
+            return;
+        }
         double dx = landing.x - this.mob.getX();
         double dz = landing.z - this.mob.getZ();
         double realDistance = Math.sqrt(dx * dx + dz * dz);
@@ -1151,7 +1248,11 @@ public class GapJumpAssistGoal extends Goal {
         }
         this.lastCanUseSig = "";
         ACTIVE_MOBS.remove(this.mob);
-        LAST_ACTIVE_TICK.put(this.mob, this.mob.tickCount);
+        if (this.launchVetoed) {
+            LAST_ACTIVE_TICK.remove(this.mob); // v31: стрибок скасовано до відриву - паркуру не було, кулдаун будівництву не потрібен
+        } else {
+            LAST_ACTIVE_TICK.put(this.mob, this.mob.tickCount);
+        }
         FLIGHT_FLOOR_Y.remove(this.mob);
 
         this.jump = null;

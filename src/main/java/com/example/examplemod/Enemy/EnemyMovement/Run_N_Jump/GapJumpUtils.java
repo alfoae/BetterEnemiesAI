@@ -152,6 +152,21 @@ public final class GapJumpUtils {
     static final double SLIME_STEP_SLOWDOWN = 0.4;
 
     /**
+     * v31: чи долітає стрибок моба зі ЗВИЧАЙНОЇ опори з розбігом не більше {@code runUpCells} блоків на {@code (dx, dz)} клітинок
+     * (за модулем) по горизонталі й {@code deltaY} вище (від'ємне - нижче). Те саме правило дальності, що й у графі шляхів
+     * ({@code GapJumpNodeEvaluator.tryRay}): політ {@link GapJumpRays#flightDistance} має влізти в {@link GapJumpRays#maxFlight}
+     * для розриву з цим розбігом. Публічне, щоб вежа ({@code TowerClimbGoal}) могла ДЕШЕВО відсіяти безнадійні проби стрибка
+     * без повного пошуку шляху.
+     */
+    public static boolean jumpFlightFits(Mob mob, int dx, int dz, double deltaY, double runUpCells) {
+        if (mob == null) {
+            return false;
+        }
+        int gap = maxJumpGap(mob, GapJumpPhysics.ORDINARY_TAKEOFF, deltaY, runUpCells);
+        return gap > 0 && GapJumpRays.flightDistance(Math.abs(dx), Math.abs(dz)) <= GapJumpRays.maxFlight(gap);
+    }
+
+    /**
      * (v15: для ПЛАНУВАННЯ більше не використовується - див. {@link #maxJumpGap}; лишено як довідкову оцінку.)
      * <p>
      * Множник дальності стрибка для блока, З ЯКОГО моб відривається, ДЛЯ ТАКОГО Δy (вгору/вниз/рівно). Береться

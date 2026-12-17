@@ -275,6 +275,23 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
     private SoftLandings.Index softIndex;
     /** v24: перевіряти розбіг для стрибків у м'яке НЕ впритик ({@code softLandingRunUpCheck}). */
     private boolean runUpCheck;
+    /**
+     * v31: перевіряти розбіг і для ЗВИЧАЙНИХ стрибків ({@code jumpRunUpCheck}).
+     */
+    private boolean jumpRunUpGate;
+    /**
+     * v31: у цього моба є активні невдалі ребра ({@link JumpFailureMemory}) - тоді кожного кандидата звіряємо з пам'яттю.
+     */
+    private boolean jumpMemoryActive;
+    /**
+     * v31: скільки звичайних стрибків відкинуто в цьому пошуку: через замалий розбіг / бо ребро в пам'яті невдач.
+     */
+    private int jumpRunUpRejected;
+    private int jumpMemoryRejected;
+    /**
+     * v31: приклад першого відкинутого розбігом стрибка - для рядка [JUMP] у логу.
+     */
+    private String jumpGateSample;
     private static final int LEDGE_PLAN_BUDGET = 24;
     private static final int[] NO_SOFT = new int[0];
     /** Скільки смертельних спусків відкинуто в цьому пошуку (для повідомлення "моб застряг"). */
@@ -681,7 +698,7 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
             if (found >= bucket.length) {
                 break; // одна група вже заповнила цілий буфер - більше з неї однаково не візьмемо (промені відсортовані: спершу найближчі)
             }
-            found = tryRay(bucket, found, ctx, ray, frontCache, dy);
+            found = tryRay(bucket, found, ctx, ray, frontCache, dy, takeoff);
         }
         buckets[dy + downLimit] = bucket;
         sizes[dy + downLimit] = found;
@@ -881,6 +898,11 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
         this.softColumnCache.clear();
         this.runUpCheck = Config.SOFT_LANDING_RUNUP_CHECK.get();
         this.softRunUpRejected = 0;
+        this.jumpRunUpGate = Config.JUMP_RUNUP_CHECK.get();
+        this.jumpMemoryActive = JumpFailureMemory.enabled() && JumpFailureMemory.activeCount(mob) > 0;
+        this.jumpRunUpRejected = 0;
+        this.jumpMemoryRejected = 0;
+        this.jumpGateSample = null;
         this.lethalRemoved = 0;
         this.softAdded = 0;
         // v25: спуски по сходинках
@@ -969,6 +991,7 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
         }
         if (searched != null) {
             FallDebug.noteSearch(searched, this.lethalRemoved, this.softAdded); // для повідомлення "моб застряг"
+            FallDebug.logJumpGate(searched, this.jumpRunUpRejected, this.jumpMemoryRejected, this.jumpGateSample); // v31
         }
     }
 
@@ -976,8 +999,10 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
      * @param dy landing.y - origin.y: {@code 0} - рівний стрибок, {@code >0} - вгору, {@code <0} - вниз
      *           (у межах {@code -JUMP_DOWN_LIMIT_BLOCKS..+JUMP_UP_LIMIT_BLOCKS} - {@link #getNeighbors})
      */
-    private int tryRay(Node[] nodes, int count, JumpCtx ctx, GapJumpRays.Ray ray, byte[] frontCache, int dy) {
+    private int tryRay(Node[] nodes, int count, JumpCtx ctx, GapJumpRays.Ray ray, byte[] frontCache, int dy,
+                       GapJumpPhysics.Takeoff takeoff) {
         BlockPos origin = ctx.origin;
+        int runUp = -1; // v31: розбіг позаду краю вздовж променя; рахуємо ліниво - лише коли на промені є звичайний кандидат
         // 1. Край у цьому напрямку? Перша клітинка має бути справжнім проваллям, ЗАВЖДИ на рівні СТАРТУ
         //    (dy тут НЕ підставляємо - "лесенка", де порожньо на обох поверхах, інакше не розпізнається як
         //    провалля). Якщо вона прохідна - звичайний крок з цього вже впорається (а стрибок згенерується
@@ -1063,6 +1088,35 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
                 } else if (!extra) {
                     // Звичайні блоки - старий код. (Сюди не потрапляємо з нестандартної опори відриву: там
                     // involvesIrregular завжди true, а промені для звичайної опори якраз у межах дальності.)
+                    // v31: від цього краю вже схибили стрибком такої самої чи більшої дальності - не плануємо його знову
+                    // (див. JumpFailureMemory: без пам'яті той самий стрибок із вежі планувався й падав тричі поспіль).
+                    if (this.jumpMemoryActive && JumpFailureMemory.isBanned(this.mob, origin, dx, dz, dy)) {
+                        this.jumpMemoryRejected++;
+                        return count; // далі по променю - ще далі, теж заборонено
+                    }
+                    // v31: РОЗБІГ. Раніше дальність бралась від УСТАЛЕНОЇ швидкості (maxJumpGap без розбігу, ~6.6 бл) - тож з вежі
+                    // планувалась діагональ 5x5 (7.07 бл між центрами), хоч розбігу там 0-1 клітинка (долітає ~3-5 бл): швидкість перед
+                    // відривом була 0.01-0.26 при сталому бігу 0.43, прогноз моделі -1.6..-1.9 бл, і моб падав на 10 блоків. Тепер так само,
+                    // як для м'яких приземлень: розбіг < RUN_UP_MAX_CELLS клітинок обмежує дальність; від 5 клітинок усе як раніше.
+                    if (this.jumpRunUpGate) {
+                        if (runUp < 0) {
+                            runUp = runUpCellsFor(origin, dx, dz);
+                        }
+                        if (runUp < GapJumpPhysics.RUN_UP_MAX_CELLS) {
+                            int gapWithRunUp = GapJumpUtils.maxJumpGap(this.mob, takeoff, dy, runUp + SOFT_RUNUP_BASE);
+                            double flight = GapJumpRays.flightDistance(dx, dz);
+                            if (flight > GapJumpRays.maxFlight(gapWithRunUp)) {
+                                this.jumpRunUpRejected++;
+                                if (this.jumpGateSample == null) {
+                                    this.jumpGateSample = "з " + origin.toShortString() + " на (" + dx + "," + dz + ") dy=" + dy
+                                            + ": політ " + String.format(java.util.Locale.ROOT, "%.2f", flight) + " бл > дальність "
+                                            + String.format(java.util.Locale.ROOT, "%.2f", GapJumpRays.maxFlight(gapWithRunUp))
+                                            + " (розрив " + gapWithRunUp + ") при розбігу " + runUp + " кл.";
+                                }
+                                return count; // далі по променю - ще далі, розбігу не вистачить і поготів
+                            }
+                        }
+                    }
                     // Коридор польоту (разом із проміжною платформою й проваллями між) має бути вільний.
                     // Якщо ні - то й далі по променю заблоковано.
                     if (!isCorridorClear(origin, corridorOf(ray, k, dy), dy)) {

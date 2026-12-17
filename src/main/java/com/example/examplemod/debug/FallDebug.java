@@ -410,6 +410,19 @@ public final class FallDebug {
         }
     }
 
+    /**
+     * v31: граф шляхів відкинув ЗВИЧАЙНІ стрибки: через замалий розбіг (jumpRunUpCheck) або бо ребро в пам'яті невдалих стрибків.
+     * Один рядок [JUMP] на пошук, не частіше за раз на 2 с на моба; нічого не друкує, якщо відкидати не було чого.
+     */
+    public static void logJumpGate(Mob mob, int runUpRejected, int memoryRejected, String sample) {
+        if (mob == null || (runUpRejected <= 0 && memoryRejected <= 0) || !DebugLog.on(DebugLog.Cat.JUMP)) {
+            return;
+        }
+        DebugLog.logThrottled(DebugLog.Cat.JUMP, mob, "jump-gate-" + mob.getId(), 2000L,
+                () -> "ГРАФ-ВІДСІК звичайних стрибків (v31): відкинуто через розбіг=" + runUpRejected
+                        + " | через пам'ять невдач=" + memoryRejected + (sample == null ? "" : " | перший: " + sample));
+    }
+
     /** Підсумок пошуку шляху (викликається з evaluator.done()) - щоб потім сказати, чи моб застряг через смертельні спуски. */
     public static void noteSearch(Mob mob, int lethalRemoved, int softAdded) {
         if (mob != null) {

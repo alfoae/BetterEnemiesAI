@@ -70,6 +70,11 @@ public final class EnemyBreak_N_BuildUtils {
     private static final Map<Mob, TerraformRules.BlockedTracker> NAV_BLOCKED_TRACKER = new WeakHashMap<>();
     // v18: чи "завис" моб на маршруті паркуру (див. parkourRouteAhead).
     private static final Map<Mob, TerraformRules.StallDetector> PARKOUR_STALL = new WeakHashMap<>();
+    /**
+     * v31: наскільки нижче за ціль може закінчуватись ЧАСТКОВИЙ маршрут паркуром, щоб іще "виправдовувати" паркур
+     * ({@link #parkourRouteAhead(Mob, Path, BlockPos)}). Те саме 2.0, що й поріг висоти в {@link #isPathBlocked}.
+     */
+    private static final double PARKOUR_END_MAX_BELOW_TARGET = 2.0;
     // v19: блок, який не вдалось поставити, бо його клітинку перетинає хітбокс самого моба: моб підстрибує, і ціль повторює
     // спробу кожен свій тік, поки моб у повітрі (див. deferForOwnHitbox / retryPendingPlacement).
     private static final Map<Mob, PendingPlacement> PENDING_PLACEMENT = new WeakHashMap<>();
@@ -217,7 +222,7 @@ public final class EnemyBreak_N_BuildUtils {
         // v17: ціль на 2+ блоки вище НЕ "заблокована", якщо до неї є ДОСЯЖНИЙ шлях зі стрибками (паркур): туди можна
         // дострибати, будувати вежу не треба. v18: те саме для ЧАСТКОВОГО маршруту паркуром (A* не дотягнувся до гравця,
         // але попереду є стрибки) - до його кінця Pursuit іде сам; і для звичайного проходу (сходи/схил).
-        boolean routeAhead = (heightRaw || navRaw) && parkourRouteAhead(mob, navPath); // є що виправдовувати
+        boolean routeAhead = (heightRaw || navRaw) && parkourRouteAhead(mob, navPath, pathTarget); // є що виправдовувати
         boolean walkWaiver = false;
         if (routeAhead) {
             rawHeightBlocked = false;
@@ -299,12 +304,32 @@ public final class EnemyBreak_N_BuildUtils {
      * {@link TerraformRules#PARKOUR_STALL_TICKS} тіків - виправдання знято, і далі працює звичайний grace.
      */
     private static boolean parkourRouteAhead(Mob mob, Path path) {
+        return parkourRouteAhead(mob, path, null);
+    }
+
+    /**
+     * v31: те саме, але для ЧАСТКОВОГО маршруту ({@code canReach == false}) з відомою ціллю: стрибок чи спуск у ньому "виправдовує"
+     * паркур, лише якщо КІНЕЦЬ маршруту не нижчий за ціль на {@link #PARKOUR_END_MAX_BELOW_TARGET}+ блоків. Інакше це не маршрут
+     * до цілі, а спуск на землю під платформою гравця: лог - 19:23:55 (кінець (28,-60,19) при цілі на Y=-50, моб зійшов з вежі й
+     * упав на 15.9 бл) і 19:24:59 (-56 -> -60); вежа кидала роботу, бо {@code hasJumpAhead} рахує будь-який сегмент, зокрема DropNode.
+     * {@code progressTarget == null} або {@link Config#PARKOUR_JUSTIFY_NEEDS_PROGRESS} вимкнено - стара поведінка.
+     */
+    private static boolean parkourRouteAhead(Mob mob, Path path, BlockPos progressTarget) {
         if (!GapJumpUtils.hasJumpAhead(path, mob)) {
             TerraformRules.StallDetector old = PARKOUR_STALL.get(mob);
             if (old != null) {
                 old.reset();
             }
             return false;
+        }
+        if (progressTarget != null && path != null && !path.canReach() && Config.PARKOUR_JUSTIFY_NEEDS_PROGRESS.get()) {
+            net.minecraft.world.level.pathfinder.Node end = path.getEndNode();
+            if (end != null && progressTarget.getY() - end.y >= PARKOUR_END_MAX_BELOW_TARGET) {
+                gateLog(mob, "route-useless", () -> "частковий маршрут паркуром закінчується на Y=" + end.y + ", а ціль на Y="
+                        + progressTarget.getY() + " (нижче на " + (progressTarget.getY() - end.y) + " бл): це спуск, а не маршрут до цілі - "
+                        + "виправдання паркуром НЕ діє");
+                return false;
+            }
         }
         TerraformRules.StallDetector stall = PARKOUR_STALL.computeIfAbsent(mob, m -> new TerraformRules.StallDetector());
         boolean stalled = stall.stalled(mob.tickCount, mob.getX(), mob.getY(), mob.getZ(),

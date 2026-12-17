@@ -63,6 +63,10 @@ public class Config {
     public static final ModConfigSpec.BooleanValue STAIR_DESCENT_BRAKE;
     public static final ModConfigSpec.DoubleValue STAIR_DESCENT_MAX_SPEED;
     public static final ModConfigSpec.BooleanValue SOFT_LANDING_RUNUP_CHECK;
+    // v31: розбіг для ЗВИЧАЙНИХ стрибків у графі шляхів, запобіжник виконавця (недолітає - не стрибати) і пам'ять невдалих стрибків.
+    public static final ModConfigSpec.BooleanValue JUMP_RUNUP_CHECK;
+    public static final ModConfigSpec.DoubleValue JUMP_UNDERSHOOT_VETO;
+    public static final ModConfigSpec.IntValue JUMP_FAILURE_MEMORY_TICKS;
     // v25: спуски по сходинках (твердих блоках) - логи зі стовпом і бетонними сходинками.
     public static final ModConfigSpec.BooleanValue WALK_OFF_ANY_DEPTH;
     public static final ModConfigSpec.IntValue WALK_OFF_MAX_DEPTH;
@@ -70,6 +74,10 @@ public class Config {
     public static final ModConfigSpec.BooleanValue CORRIDOR_GLANCE;
     public static final ModConfigSpec.BooleanValue RNJ_HANDOFF_HOLD;
     public static final ModConfigSpec.BooleanValue TOWER_JUMP_FIRST;
+    // v31: вежа - горизонтальна дальність проби стрибка, виправдання паркуром лише за прогресом, кутовий стовпчик стіни.
+    public static final ModConfigSpec.BooleanValue TOWER_JUMP_REACH_CHECK;
+    public static final ModConfigSpec.BooleanValue PARKOUR_JUSTIFY_NEEDS_PROGRESS;
+    public static final ModConfigSpec.BooleanValue TOWER_WALL_CORNER;
     // v27: ЗОНА приземлення спуску збігом (розбіг і політ уперед на ту саму підлогу) і біг без паузи після приземлення.
     public static final ModConfigSpec.BooleanValue LANDING_ZONE;
     public static final ModConfigSpec.DoubleValue LANDING_ZONE_MAX_REACH;
@@ -192,6 +200,24 @@ public class Config {
                         "ФОЛБЕКОМ - на випадок, коли стрибком дістатись не виходить. false - стара поведінка (шлях перевіряється",
                         "лише за звичайним розкладом, до 40 тіків із тротлінгом).")
                 .define("towerJumpFirst", true);
+
+        TOWER_JUMP_REACH_CHECK = builder
+                .comment("Вежа: перед пробою 'чи вже можна допригнути' (towerJumpFirst) перевіряється й ГОРИЗОНТАЛЬНА дальність, а не лише висота.",
+                        "Якщо гравець так далеко, що з вежі фізично не долетіти (навіть із запасом на розбіг у 1 клітинку), шар одразу без проби:",
+                        "стіна наперед добудовується як звичайно, власні блоки стіни НЕ ламаються. false - лише висота (як було до v31).")
+                .define("towerJumpReachCheck", true);
+
+        PARKOUR_JUSTIFY_NEEDS_PROGRESS = builder
+                .comment("Частковий шлях (A* не дійшов до гравця) зі стрибком чи спуском 'виправдовує' паркур і зупиняє вежу лише тоді, коли його КІНЕЦЬ",
+                        "не нижчий за ціль на 2+ блоки. Інакше це не маршрут до цілі, а спуск на землю: вежа раніше кидала роботу, моб зсковзував з неї й падав",
+                        "на 10-15 блоків (логи: STOP TowerClimbGoal з isPathBlocked=false при canReach=false). false - як було до v31.")
+                .define("parkourJustifyNeedsProgress", true);
+
+        TOWER_WALL_CORNER = builder
+                .comment("Вежа: будувати КУТОВИЙ стовпчик діагональної стіни. Стіна ставила його ОСТАННІМ, коли два бічні стовпчики вже закривали йому грані",
+                        "з боку очей, тож він майже ніколи не ставився (НЕМАЄ-ПРЯМОЇ-ВИДИМОСТІ, ~1.6 с очікування на кожен шар, потім 'СТІНА-ЗДАЮСЬ').",
+                        "false (за замовчуванням) - стіна з одного-двох бічних стовпчиків без кута; між ними лишається діагональна щілина.")
+                .define("towerWallCorner", false);
 
         builder.pop();
 
@@ -359,6 +385,25 @@ public class Config {
                         "Моб розганяється з нуля до ~90% повної швидкості за ~2.3 блока; на коротшому розбігу дальність стрибка менша, і вузол-кандидат",
                         "відкидається, якщо не долітає. false - дальність рахується від повної швидкості (як було в v23).")
                 .define("softLandingRunUpCheck", true);
+
+        JUMP_RUNUP_CHECK = builder
+                .comment("Звичайні стрибки через проміжок (RNJ-граф) враховують РОЗБІГ так само, як стрибки в м'яке: скільки блоків опори є позаду краю,",
+                        "щоб розігнатись. Без цього граф міряв дальність від УСТАЛЕНОЇ швидкості (≈6.6 бл) і планував діагональ 5x5 з вежі, де розбігу",
+                        "0-1 клітинка (реально долітає ≈3-5 бл) - моб стрибав і падав. Від 5 клітинок розбігу нічого не змінюється.",
+                        "false - дальність від повної швидкості без розбігу (як було до v31).")
+                .define("jumpRunUpCheck", true);
+
+        JUMP_UNDERSHOOT_VETO = builder
+                .comment("Запобіжник виконавця (GapJumpAssistGoal): якщо за ВЛАСНОЮ моделлю рівний або висхідний стрибок не долітає більше ніж на стільки блоків,",
+                        "моб НЕ стрибає: ребро (край -> приземлення) йде в пам'ять невдач, шлях перераховується. Прогноз і раніше писався в лог,",
+                        "але на рішення не впливав. Модель трохи песимістична (у двох зразках з логу занижувала дальність ≈1 бл), тому запас за замовчуванням 1.0.",
+                        "0 - вимкнено (стрибати завжди, як було до v31).")
+                .defineInRange("jumpUndershootVeto", 1.0D, 0.0D, 6.0D);
+
+        JUMP_FAILURE_MEMORY_TICKS = builder
+                .comment("Скільки тіків моб пам'ятає невдале (відхилене запобіжником або фактично схиблене) ребро стрибка й не планує його знову.",
+                        "Без пам'яті той самий стрибок планувався заново й падав по три рази поспіль. 20 тіків = 1 с. 0 - не пам'ятати.")
+                .defineInRange("jumpFailureMemoryTicks", 600, 0, 12000);
 
         WALK_OFF_ANY_DEPTH = builder
                 .comment("Спуск зі збігом на СУСІДНЮ клітинку (в т.ч. діагональну за кутом блока) на ТВЕРДИЙ блок будь-якої глибини, яку моб переживе,",

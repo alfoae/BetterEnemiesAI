@@ -348,6 +348,14 @@ public final class BuildTrace {
         if (ws == null) {
             return "ціль зникла зі списку";
         }
+        // v31: власна причина ПЕРШОЮ. Раніше "ПЕРЕХОПЛЕНО" шукалось першим, тож коли вежа завершилась САМА (canContinueToUse()==false цього ж
+        // тіку), а в тому ж тіку стартувала ціль з вищим пріоритетом (BetterZombieGoalAi), лог хибно писав, що вежу перехопили.
+        if (ws.getGoal() instanceof BuildGoalDebug ownDebug) {
+            String own = BuildDebug.stopReason(mob, ownDebug.debugStopWhy());
+            if (own.startsWith("canContinueToUse()==false")) {
+                return own;
+            }
+        }
         for (String t : started) {
             WrappedGoal wt = byLabel.get(t);
             if (wt == null || wt.getPriority() >= ws.getPriority()) {
@@ -460,7 +468,11 @@ public final class BuildTrace {
                     continue;
                 }
                 boolean replaceable = r.getGoal().isInterruptable() && g.getPriority() < r.getPriority();
-                if (!replaceable) {
+                // v31: власник прапорців з ВИЩИМ чи рівним пріоритетом (число менше або те саме) - це штатна робота GoalSelector, а не
+                // голодування (22 хибні рядки "BuildPathGoal(4) проти TowerClimbGoal(2)" у логу). Голодування - лише коли прапорці тримає
+                // НЕпереривна ціль з НИЖЧИМ пріоритетом, ніж у тієї, що чекає.
+                boolean legitimate = r.getPriority() <= g.getPriority();
+                if (!replaceable && !legitimate) {
                     blockers.append(label(r)).append(r.getFlags()).append(" переривна=").append(r.getGoal().isInterruptable())
                             .append("; ");
                 }

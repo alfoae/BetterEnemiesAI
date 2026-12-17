@@ -2,6 +2,7 @@ package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 
 import com.example.examplemod.Config;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyBehavior;
+import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpUtils;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.Run_N_JumpUtils;
 import com.example.examplemod.debug.BuildDebug;
 import com.example.examplemod.debug.BuildGoalDebug;
@@ -74,8 +75,14 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     private static final int BREAK_ACTION_COOLDOWN_TICKS = 20;
     private static final double NAV_ARRIVE_DIST_SQ = 4.0;
     private static final int WALL_HEIGHT = 2; // "стінку, яка буде мобу по голову"
+    // v31: оцінка розбігу на верхівці вежі для ПОПЕРЕДНЬОЇ перевірки дальності стрибка (jumpReachPlausible): 1 клітинка + 0.3 бази, як у
+    // графі (SOFT_RUNUP_BASE). Це щедро: у логу швидкості перед відривом (0.011/0.054/0.259) відповідають розбігу лише 0.35-0.9 клітинки.
+    // Перевірка на 15 шарах з логу: з 0.3 проба йшла б на 0 шарах, з 1.3 - на 3 (моб на 5-7 бл ВИЩЕ за ціль), з 2.3 - на 5.
+    // Вердикт все одно дає A* зі справжнім розбігом.
+    private static final double JUMP_REACH_RUNUP_BLOCKS = 1.3;
     // Наскільки менша складова (dx чи dz) має бути відносно більшої, щоб вважати напрямок
-    // ДІАГОНАЛЬНИМ (і будувати кутовий блок), а не чисто кардинальним (1 блок). 0.5 = менша
+    // ДІАГОНАЛЬНИМ (два бічні стовпчики стіни, а кутовий - лише за Config.TOWER_WALL_CORNER), а не чисто кардинальним
+    // (1 стовпчик). 0.5 = менша
     // складова хоча б половина більшої.
     private static final double DIAGONAL_RATIO_THRESHOLD = 0.5;
     private static final Direction[] CARDINALS =
@@ -795,7 +802,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
                 String dxz = tracked == null ? "гравця нема" : "dx(гравець-моб)=" + BuildDebug.f2(tracked.getX() - this.mob.getX())
                         + " dz=" + BuildDebug.f2(tracked.getZ() - this.mob.getZ());
                 return "ноги=" + BuildDebug.p(feet) + " layerY=" + this.layerY + " | замороження напрямку стіни: " + dxz + " -> A=" + this.wallDirA + " B=" + this.wallDirB
-                        + (this.wallDirB != null ? " (діагональ: 3 стовпчики стіни)" : " (пряма: 1 стовпчик стіни)")
+                        + (this.wallDirB != null ? (Config.TOWER_WALL_CORNER.get() ? " (діагональ: 3 стовпчики стіни)" : " (діагональ: 2 бічні стовпчики стіни, без кутового)") : " (пряма: 1 стовпчик стіни)")
                         + " | TOWER_JUMP_FIRST=" + Config.TOWER_JUMP_FIRST.get() + " -> проба_стрибка=" + this.jumpCheck
                         + " (PENDING: перед стіною спитаю свіжий шлях, чи вже можна допригнути; DONE: пробу пропускаю)"
                         + " | колонка=" + BuildDebug.p(this.pillarColumn) + " | " + BuildDebug.mobBrief(this.mob);
@@ -815,7 +822,29 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         Vec3 chasePos = PursuitEnemyBehavior.getChasePosition(this.mob);
         if (chasePos == null) return false;
         BlockPos target = EnemyBreak_N_BuildUtils.pathTargetCell(this.mob, chasePos);
-        return TerraformRules.jumpMayBePossible(target.getY(), feetY);
+        if (!TerraformRules.jumpMayBePossible(target.getY(), feetY)) return false;
+        return !Config.TOWER_JUMP_REACH_CHECK.get() || jumpReachPlausible(target, feetY);
+    }
+
+    /**
+     * v31: чи ВЗАГАЛІ долітає стрибок із верхівки вежі до {@code target} по ГОРИЗОНТАЛІ. Раніше {@link #jumpPlausibleFrom} дивився лише
+     * на висоту, тож проба "чи вже можна допригнути" запускалась на КОЖНОМУ шарі, навіть коли гравець за 7-8.6 бл (у логу - усі 15 шарів
+     * із пробою, 12 відповідей "допригнути ще не можна"), і щоразу без потреби ламались власні блоки стіни ({@code openOwnHeadWall}).
+     * <p>
+     * Оцінка ОПТИМІСТИЧНА (щоб не відсікти реальний стрибок): розбіг із запасом ({@link #JUMP_REACH_RUNUP_BLOCKS}) і два варіанти відриву:
+     * з верхівки стовпа (ноги на {@code feetY}) або зі сходинки стіни - власного блока на рівні ніг, на який моб зійде: вона на
+     * клітинку ближче до гравця вздовж однієї з осей і на 1 блок вище, тож стрибок від неї на 1 блок нижчий (так само A* будує
+     * маршрут: крок на сходинку, а далі стрибок). Правило дальності те саме, що в графі шляхів ({@link GapJumpUtils#jumpFlightFits});
+     * остаточний вердикт усе одно дає свіжий A* зі справжнім розбігом.
+     */
+    private boolean jumpReachPlausible(BlockPos target, int feetY) {
+        BlockPos here = this.mob.blockPosition();
+        int ax = Math.abs(target.getX() - here.getX());
+        int az = Math.abs(target.getZ() - here.getZ());
+        double dy = target.getY() - feetY;
+        if (GapJumpUtils.jumpFlightFits(this.mob, ax, az, dy, JUMP_REACH_RUNUP_BLOCKS)) return true;
+        if (ax > 0 && GapJumpUtils.jumpFlightFits(this.mob, ax - 1, az, dy - 1.0, JUMP_REACH_RUNUP_BLOCKS)) return true;
+        return az > 0 && GapJumpUtils.jumpFlightFits(this.mob, ax, az - 1, dy - 1.0, JUMP_REACH_RUNUP_BLOCKS);
     }
 
     /**
@@ -1010,7 +1039,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         double smaller = Math.min(absDx, absDz);
         if (smaller >= bigger * DIAGONAL_RATIO_THRESHOLD) {
             this.wallDirA = ns;
-            this.wallDirB = ew; // діагональ - додається ще й кутовий блок нижче
+            this.wallDirB = ew; // діагональ - два бічні стовпчики (кутовий - лише якщо Config.TOWER_WALL_CORNER, див. wallBases)
         } else if (absDx >= absDz) {
             this.wallDirA = ew;
             this.wallDirB = null;
@@ -1021,9 +1050,14 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     }
 
     /**
-     * Опорні клітинки стовпчиків стіни для шару з ногами в {@code feet}: 1 клітинка з боку гравця (кардинальний випадок) або 3
-     * (обидва кардинальні + сам кутовий) для діагоналі - без кутового блока два кардинальні торкаються лише по діагоналі й
-     * лишають щілину, крізь яку може "виглядати" ребро хітбокса моба.
+     * Опорні клітинки стовпчиків стіни для шару з ногами в {@code feet}: 1 клітинка з боку гравця (кардинальний випадок) або 2
+     * (обидва кардинальні) для діагоналі.
+     * <p>
+     * v31: КУТОВИЙ стовпчик діагоналі ({@code feet + A + B}) за замовчуванням НЕ будується ({@link Config#TOWER_WALL_CORNER} = false).
+     * Раніше він ішов ОСТАННІМ у списку, коли обидва бічні стовпчики вже стояли й закривали йому грані з боку очей моба, тож
+     * {@code hasDirectSightOfCell} майже завжди відмовляв (лог: 13 разів СТІНА-ЗДАЮСЬ і 1204 відмови НЕМАЄ-ПРЯМОЇ-ВИДИМОСТІ за ~3 хв),
+     * кожен шар чекав ~32 тіки даремно, а зламаний власний блок кута (openOwnHeadWall) повернути було неможливо. Ціна відмови від кута -
+     * між двома бічними стовпчиками лишається діагональна щілина, крізь яку може "виглядати" ребро хітбокса моба.
      */
     private List<BlockPos> wallBases(BlockPos feet) {
         List<BlockPos> bases = new ArrayList<>(3);
@@ -1031,7 +1065,9 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         bases.add(feet.relative(this.wallDirA));
         if (this.wallDirB != null) {
             bases.add(feet.relative(this.wallDirB));
-            bases.add(feet.relative(this.wallDirA).relative(this.wallDirB));
+            if (Config.TOWER_WALL_CORNER.get()) {
+                bases.add(feet.relative(this.wallDirA).relative(this.wallDirB));
+            }
         }
         return bases;
     }
