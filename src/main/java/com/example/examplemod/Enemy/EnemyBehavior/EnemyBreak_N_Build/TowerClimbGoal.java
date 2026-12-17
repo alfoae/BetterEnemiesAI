@@ -287,7 +287,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         if (player == null) return;
 
         TowerZoneData zone = TowerZoneData.updateForClimbingMob(this.mob, level);
-        if (zone == null) return; // теоретично неможливо тут (player != null вище), про всяк випадок
+        if (zone == null) return; // теоретично неможливо тут (player != null вище), про всяк випадок.
 
         if (this.mob.tickCount % 20 == 0) {
             BlockPos herePos = EnemyBreak_N_BuildUtils.feetCell(this.mob);
