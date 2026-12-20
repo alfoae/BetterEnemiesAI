@@ -818,6 +818,13 @@ public final class EnemyBreak_N_BuildUtils {
         }
 
         int prevComputeTick = cache.lastRealComputeTick; // v30: лише для логу (скільки тіків минуло між двома справжніми розрахунками)
+        if (forced) {
+            // v32: ванільний PathNavigation.createPath() НЕ рахує нічого, а віддає НАЯВНИЙ шлях навігатора, поки той не дойдений і ціль
+            // та сама (this.path != null && !isDone() && targets.contains(targetPos)). Тож "свіжа" проба вежі (requestFreshPath) у логах
+            // повертала ТОЙ САМИЙ 3-вузловий шлях (next=2) по ~5 с поспіль і не бачила щойно поставлених блоків мосту. Скидаємо шлях
+            // навігатора ПЕРЕД обчисленням - тоді createPath() гарантовано запускає справжній A*.
+            mob.getNavigation().stop();
+        }
         Path path = mob.getNavigation().createPath(pathTarget, 0);
         cache.lastRealComputeTick = mob.tickCount;
         cache.computeSeq++;
@@ -1086,6 +1093,15 @@ public final class EnemyBreak_N_BuildUtils {
             return;
         }
         placeBlock(level, pending.pos, mob, pending.reason);
+    }
+
+    /**
+     * v32: забуває відкладену (через хітбокс) постановку блока й паузу "здаюсь" - для нового заходу вежі після зриву з конструкції:
+     * стара пауза (до 40 тіків) і застарілий блок іншої колонки не мають гальмувати нову спробу.
+     */
+    public static void clearPlacementState(Mob mob) {
+        PENDING_PLACEMENT.remove(mob);
+        HITBOX_GIVE_UP_UNTIL.remove(mob);
     }
 
     /**
