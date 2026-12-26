@@ -167,6 +167,21 @@ public final class GapJumpUtils {
     }
 
     /**
+     * v34: як {@link #jumpFlightFits}, але розбіг - ТОЧНО як у графі шляхів: клітинки опори позаду краю {@code takeoffFeet}
+     * уздовж лінії стрибка ({@code standable} - чи є там, або буде, де стояти) плюс той самий базовий розбіг.
+     */
+    public static boolean jumpFitsLikeGraph(Mob mob, BlockPos takeoffFeet, int dx, int dz, double deltaY,
+                                            java.util.function.Predicate<BlockPos> standable) {
+        if (mob == null) return false;
+        int cells = GapJumpPhysics.runUpCellsBehind((x, y, z) -> standable.test(new BlockPos(x, y, z)),
+                takeoffFeet.getX(), takeoffFeet.getY(), takeoffFeet.getZ(), dx, dz);
+        int gap = Config.JUMP_RUNUP_CHECK.get() && cells < GapJumpPhysics.RUN_UP_MAX_CELLS
+                ? maxJumpGap(mob, GapJumpPhysics.ORDINARY_TAKEOFF, deltaY, cells + GapJumpNodeEvaluator.SOFT_RUNUP_BASE)
+                : maxJumpGap(mob, GapJumpPhysics.ORDINARY_TAKEOFF, deltaY);
+        return gap > 0 && GapJumpRays.flightDistance(Math.abs(dx), Math.abs(dz)) <= GapJumpRays.maxFlight(gap);
+    }
+
+    /**
      * (v15: для ПЛАНУВАННЯ більше не використовується - див. {@link #maxJumpGap}; лишено як довідкову оцінку.)
      * <p>
      * Множник дальності стрибка для блока, З ЯКОГО моб відривається, ДЛЯ ТАКОГО Δy (вгору/вниз/рівно). Береться

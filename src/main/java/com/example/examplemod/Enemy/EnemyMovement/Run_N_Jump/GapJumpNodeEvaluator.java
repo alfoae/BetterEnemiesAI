@@ -347,7 +347,7 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
     /**
      * v24: до цілих клітинок розбігу додаємо: моб стартує з центру найдальшої клітинки, а відрив - трохи за центром краю.
      */
-    private static final double SOFT_RUNUP_BASE = 0.3;
+    static final double SOFT_RUNUP_BASE = 0.3;
     /**
      * На якій глибині рахується радіус індексу (далі досяжність росте повільно).
      */

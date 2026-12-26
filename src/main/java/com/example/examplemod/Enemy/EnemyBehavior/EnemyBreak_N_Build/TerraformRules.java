@@ -226,6 +226,14 @@ final class TerraformRules {
         private int lastObservedTick = NO_TICK;
         private boolean verdict;
         private int seenComputeSeq = -1;
+        private boolean skipGraceOnce;
+
+        /**
+         * v34: наступне "заблоковано" одразу минає grace (паркур щойно скінчився - чекати вдруге нема чого).
+         */
+        void skipGraceOnce() {
+            this.skipGraceOnce = true;
+        }
 
         boolean verdict() {
             return this.verdict;
@@ -275,10 +283,15 @@ final class TerraformRules {
             if (!rawBlocked) {
                 this.sinceTick = NO_TICK;
                 this.verdict = false;
+                this.skipGraceOnce = false;
                 return false;
             }
             if (this.sinceTick == NO_TICK) {
                 this.sinceTick = obsTick;
+            }
+            if (this.skipGraceOnce) {
+                this.sinceTick = Math.min(this.sinceTick, obsTick - graceTicks);
+                this.skipGraceOnce = false;
             }
             this.verdict = obsTick - this.sinceTick >= graceTicks;
             return this.verdict;

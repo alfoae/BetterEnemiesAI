@@ -377,6 +377,13 @@ public class GapJumpAssistGoal extends Goal {
     }
 
     /**
+     * v34: тік (моба), коли паркур востаннє був активний, або null.
+     */
+    public static Integer lastActiveTick(Mob mob) {
+        return LAST_ACTIVE_TICK.get(mob);
+    }
+
+    /**
      * v18: ціль активна й моб ще вище нижньої межі польоту сегмента ({@link #FLIGHT_FLOOR_Y}) - політ іде за планом, а не
      * падіння. Клатч у цей момент зайвий.
      */

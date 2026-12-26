@@ -51,7 +51,7 @@ public final class GapJumpPhysics {
     public static final double JUMP_VERTICAL_VELOCITY = 0.42;
     public static final double GRAVITY_PER_TICK = 0.08;
     public static final double VERTICAL_DRAG_PER_TICK = 0.98;
-    static final double AIR_FRICTION = 0.91;
+    public static final double AIR_FRICTION = 0.91;
 
     /**
      * Тертя ЗВИЧАЙНОГО блока під ногами (0.6). Константи польоту нижче ({@link #GROUND_FRICTION},

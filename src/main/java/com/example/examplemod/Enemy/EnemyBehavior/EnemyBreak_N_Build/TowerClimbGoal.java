@@ -2,8 +2,10 @@ package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 
 import com.example.examplemod.Config;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyBehavior;
+import com.example.examplemod.Enemy.EnemyBehavior.EnemyShootAhead.PlayerVelocityTracker;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpUtils;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.Run_N_JumpUtils;
+import com.example.examplemod.Enemy.EnemyMovement.SafeFall.SoftLandings;
 import com.example.examplemod.debug.BuildDebug;
 import com.example.examplemod.debug.BuildGoalDebug;
 import com.example.examplemod.debug.DebugLog;
@@ -16,6 +18,7 @@ import net.minecraft.world.entity.ai.goal.Goal;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.pathfinder.Path;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
@@ -129,19 +132,24 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     private static final int COLUMN_STAND_SCAN = 3;
     // v33: після невдалої спроби стрибнути зі стіни - нова, лише коли гравець перейшов в іншу клітинку або моб вище на стільки.
     private static final int REACH_RETRY_RISE = 3;
+    // v34: зійти з власної конструкції без урону - не далі ніж на стільки блоків (ванільна безпечна висота падіння)
+    private static final int SAFE_STEP_DOWN_BLOCKS = 3;
+    private static final int STEP_DOWN_TIMEOUT_TICKS = 40;
     private final Mob mob;
     private Stage stage = Stage.DECIDE;
     private BlockPos pillarColumn;   // закомітчена (x,z) колонка підйому (Y не використовується)
     private BlockPos sidestepTarget;
+    private final Set<Long> badColumns = new HashSet<>(); // колонки, де стіна не вийшла
+    private BlockPos stepDownTarget;     // v34: свідомий спуск з власної конструкції: куди ступаємо (null - не спускаємось)
+    private double stepDownFromY;
     private BlockPos target7x7;
     private int to7x7StuckTicks;
     private int layerY = Integer.MIN_VALUE; // Y, для якого вже заморожений напрямок стіни нижче
     private Direction wallDirA;
     private Direction wallDirB;      // != null лише для діагонального (кутового) випадку
-    private final Set<Long> badColumns = new HashSet<>(); // колонки, де стіна не вийшла
+    private int stepDownStartTick;
     // v21: стан ОДНОГО шару піларингу (див. tickPillarGround / tickPillarAir).
     private BlockPos takeoffFeet;        // клітинка ніг у момент останньої команди стрибка (від неї росте стіна у польоті)
-    private long nextCrossJumpTick;      // game time, раніше якого не стрибаємо крізь проламану стелю (CROSS_AND_DIG)
     private double layerStandY;          // v33: точна висота ніг, на якій почався шар (нижче - моб падає, а не стрибає)
     // v33: != null - стіну більше НЕ будуємо: з її верхівки (це клітинки ніг на ній) уже долетить стрибок; сходимо туди.
     private List<BlockPos> reachWallTops;
@@ -152,6 +160,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     private int failedJumps;             // стрибки поспіль без жодного просування
     private int columnTicks;             // тіків, поки добираємось і стаємо в колонку
     private boolean relocating;          // переходимо в іншу колонку: власні залишки стіни на шляху можна копати
+    private long nextCrossJumpTick;      // game time, раніше якого не стрибаємо крізь проламану стелю (CROSS_AND_DIG)
     private long jumpIssuedTick = Long.MIN_VALUE / 2; // game time останньої команди стрибка
     private long lastWallProgressTick;   // game time останнього поставленого блока стіни (для "здаюсь і стрибаю без неї")
     private JumpCheck jumpCheck = JumpCheck.DONE;
@@ -253,6 +262,21 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         return result;
     }
 
+    /**
+     * v34: на скільки блоків моб упаде, ступивши в клітинку {@code step} (1..{@link #SAFE_STEP_DOWN_BLOCKS}), або 0 - не варто:
+     * опори в цих межах нема, внизу рідина чи небезпечний блок. Тоді, як і раніше, міст.
+     */
+    private static int safeStepDownDepth(ServerLevel level, BlockPos step) {
+        for (int depth = 1; depth <= SAFE_STEP_DOWN_BLOCKS; depth++) {
+            BlockState landing = level.getBlockState(step.below(depth));
+            if (landing.isSolid() || !landing.getFluidState().isEmpty() || SoftLandings.isHazardBlock(landing))
+                return 0;
+            BlockState floor = level.getBlockState(step.below(depth + 1));
+            if (floor.isSolid()) return SoftLandings.isHazardBlock(floor) ? 0 : depth;
+        }
+        return 0;
+    }
+
     // v30: колишнє тіло canContinueToUse() без змін логіки; додано лише запис причини зупинки (dbgStopWhy).
     private boolean canContinueInner() {
         if (!EnemyBreak_N_BuildUtils.canOperate(this.mob)) {
@@ -273,11 +297,13 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
             return false;
         }
         boolean blocked = EnemyBreak_N_BuildUtils.isPathBlocked(this.mob, chasePos);
-        if (!blocked) {
-            this.dbgStopWhy = "isPathBlocked=false: шлях до гравця вже не заблокований (або перебив паркур: isParkourBusy="
+        // v34: "не заблоковано" ще не привід злазити - маршрут мусить справді доходити до гравця (частковий паркур - не вихід)
+        boolean done = !blocked && routeReachesPlayer(chasePos);
+        if (done) {
+            this.dbgStopWhy = "маршрут доходить до гравця (isPathBlocked=false; isParkourBusy="
                     + EnemyBreak_N_BuildUtils.isParkourBusy(this.mob) + ")";
         }
-        return blocked;
+        return !done;
     }
 
     @Override
@@ -324,6 +350,17 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         }
     }
 
+    // v34: вихід із вежі - лише маршрут, який справді доходить до гравця (частковий паркур, напр. на старий стовп, - не вихід)
+    private boolean routeReachesPlayer(Vec3 chasePos) {
+        Player player = PursuitEnemyBehavior.getTrackedPlayer(this.mob);
+        if (player != null) { // уже дістає ударом (та сама дальність, що в PursuitEnemyMeleeBehavior)
+            double reach = this.mob.getBbWidth() * 2.0D + player.getBbWidth();
+            if (this.mob.distanceToSqr(player) <= reach * reach) return true;
+        }
+        Path path = EnemyBreak_N_BuildUtils.getOrComputePath(this.mob, chasePos);
+        return path != null && path.canReach();
+    }
+
     @Override
     public void tick() {
         // Дефолт бігу — АЛЕ НЕ в CLIMBING/CROSS_AND_DIG: там mob.getJumpControl().jump()
@@ -339,6 +376,8 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         }
 
         if (!(this.mob.level() instanceof ServerLevel level)) return;
+        // v34: посеред свідомого спуску іншої логіки нема: нічого не підкладаємо й не вважаємо це зривом
+        if (tickStepDown()) return;
         // v19: блок, відкладений через власний хітбокс моба, повторюємо щотіку, поки моб підстрибнув (див. placeBlock).
         EnemyBreak_N_BuildUtils.retryPendingPlacement(level, this.mob);
         Player player = PursuitEnemyBehavior.getTrackedPlayer(this.mob);
@@ -374,40 +413,6 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         if (this.stage == Stage.BRIDGE_TO_PLAYER) {
             tickBridgeToPlayer(level, player, zone);
         }
-    }
-
-    private void decide(ServerLevel level, TowerZoneData zone, Player player) {
-        if (tryEnter7x7IfReachable(zone)) return;
-
-        // ВИПРАВЛЕНО (живий тест): раніше шукали вихід відносно ПОТОЧНОЇ позиції моба - якщо той
-        // зупинився далеко (наприклад melee просто йшла, поки могла, і стала за 12+ блоків),
-        // стовп починався саме там. "Проекція" з опису - це позиція БІЛЯ ГРАВЦЯ, тому шукаємо
-        // відносно гравця; моб сам дійде туди через stepToward() у CLIMBING.
-        BlockPos playerPos = player.getOnPos().above();
-        BlockPos here = EnemyBreak_N_BuildUtils.feetCell(this.mob);
-        // v33: уже на своїй вежі за кільцем - лишаємось (посеред підйому не переїжджаємо); інакше - з пріоритетом "одна стіна".
-        BlockPos exit = isOnOwnStructure(level) && !zone.isColumnInsideFootprint(here.getX(), here.getZ())
-                ? here : choosePillarColumn(level, zone, playerPos);
-        // Узгоджений фолбек: валідної точки старту нема (заблоковано з усіх боків) - будуємось
-        // де стоїмо, а не софтлочимось без дій.
-        commitPillar(exit != null ? exit : EnemyBreak_N_BuildUtils.feetCell(this.mob));
-        EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG TowerClimbGoal] DECIDE -> CLIMBING, комітнуто "
-                + this.pillarColumn);
-        if (BuildDebug.on()) {
-            final BlockPos mobFeet = EnemyBreak_N_BuildUtils.feetCell(this.mob);
-            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "DECIDE", () -> "гравець_стоїть(getOnPos+1)=" + BuildDebug.p(playerPos)
-                    + " | ПОШУК старту стовпа (пріоритет: рівно навпроти гравця, за кільцем заборони), радіус пошуку до "
-                    + (Config.TOWER_ZONE_SCAN_RADIUS.get() + Config.TOWER_ZONE_REACH_CAP.get() + 4) + ": "
-                    + (exit == null ? "НЕ ЗНАЙДЕНО -> комічу колонку під ногами моба"
-                    : "знайдено " + BuildDebug.p(exit) + " на кільці Чебишова r=" + Math.max(Math.abs(exit.getX() - playerPos.getX()),
-                    Math.abs(exit.getZ() - playerPos.getZ())) + " від гравця")
-                    + " | моб_ноги=" + BuildDebug.p(mobFeet) + " моб_уже_всередині_кільця_заборони=" + zone.isColumnInsideFootprint(mobFeet.getX(), mobFeet.getZ())
-                    + " | КОМІТ колонка=" + BuildDebug.p(this.pillarColumn) + " | рівний_майданчик(7x7)=" + BuildDebug.p(zone.getFull7x7Center())
-                    + " | " + zone.debugSummary());
-            BuildDebug.zoneMap(this.mob, "DECIDE: комічу колонку стовпа", zone, mobFeet, playerPos, this.pillarColumn, null,
-                    zone.getFull7x7Center(), null, null);
-        }
-        enterStage(Stage.CLIMBING, "DECIDE завершено: колонку стовпа закомічено");
     }
 
     /**
@@ -886,26 +891,39 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         return false;
     }
 
-    /**
-     * v33: у цій колонці стіна не виходить (або в неї не стати) - беремо іншу за тим самим пріоритетом. Іншої нема - пробуємо тут.
-     */
-    private void relocateColumn(ServerLevel level, TowerZoneData zone, Player player, String why) {
-        this.badColumns.add(PlatformScanner.key(this.pillarColumn.getX(), this.pillarColumn.getZ()));
-        BlockPos next = choosePillarColumn(level, zone, player.getOnPos().above());
-        if (next == null) {
-            this.badColumns.clear();
-            next = this.pillarColumn;
-        }
-        final BlockPos chosen = next;
-        EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: " + why + " -> інша колонка " + chosen.toShortString());
+    private void decide(ServerLevel level, TowerZoneData zone, Player player) {
+        if (!zone.hasData()) return; // v34: без жодного скану "поза кільцем" виглядає вся карта - чекаємо тік-два
+        if (tryEnter7x7IfReachable(zone)) return;
+
+        // ВИПРАВЛЕНО (живий тест): раніше шукали вихід відносно ПОТОЧНОЇ позиції моба - якщо той
+        // зупинився далеко (наприклад melee просто йшла, поки могла, і стала за 12+ блоків),
+        // стовп починався саме там. "Проекція" з опису - це позиція БІЛЯ ГРАВЦЯ, тому шукаємо
+        // відносно гравця; моб сам дійде туди через stepToward() у CLIMBING.
+        BlockPos playerPos = playerStanding(level, player);
+        BlockPos here = EnemyBreak_N_BuildUtils.feetCell(this.mob);
+        // v33: уже на своїй вежі за кільцем - лишаємось (посеред підйому не переїжджаємо); інакше - з пріоритетом "одна стіна".
+        BlockPos exit = isOnOwnStructure(level) && !zone.isColumnInsideFootprint(here.getX(), here.getZ())
+                ? here : choosePillarColumn(level, zone, playerPos);
+        // Узгоджений фолбек: валідної точки старту нема (заблоковано з усіх боків) - будуємось
+        // де стоїмо, а не софтлочимось без дій.
+        commitPillar(exit != null ? exit : EnemyBreak_N_BuildUtils.feetCell(this.mob));
+        EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG TowerClimbGoal] DECIDE -> CLIMBING, комітнуто "
+                + this.pillarColumn);
         if (BuildDebug.on()) {
-            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ІНША-КОЛОНКА", () -> why + " | стара=" + BuildDebug.p(this.pillarColumn)
-                    + " нова=" + BuildDebug.p(chosen) + " | " + BuildDebug.mobBrief(this.mob));
+            final BlockPos mobFeet = EnemyBreak_N_BuildUtils.feetCell(this.mob);
+            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "DECIDE", () -> "гравець_стоїть(getOnPos+1)=" + BuildDebug.p(playerPos)
+                    + " | ПОШУК старту стовпа (пріоритет: рівно навпроти гравця, за кільцем заборони), радіус пошуку до "
+                    + (Config.TOWER_ZONE_SCAN_RADIUS.get() + Config.TOWER_ZONE_REACH_CAP.get() + 4) + ": "
+                    + (exit == null ? "НЕ ЗНАЙДЕНО -> комічу колонку під ногами моба"
+                    : "знайдено " + BuildDebug.p(exit) + " на кільці Чебишова r=" + Math.max(Math.abs(exit.getX() - playerPos.getX()),
+                    Math.abs(exit.getZ() - playerPos.getZ())) + " від гравця")
+                    + " | моб_ноги=" + BuildDebug.p(mobFeet) + " моб_уже_всередині_кільця_заборони=" + zone.isColumnInsideFootprint(mobFeet.getX(), mobFeet.getZ())
+                    + " | КОМІТ колонка=" + BuildDebug.p(this.pillarColumn) + " | рівний_майданчик(7x7)=" + BuildDebug.p(zone.getFull7x7Center())
+                    + " | " + zone.debugSummary());
+            BuildDebug.zoneMap(this.mob, "DECIDE: комічу колонку стовпа", zone, mobFeet, playerPos, this.pillarColumn, null,
+                    zone.getFull7x7Center(), null, null);
         }
-        this.jumpCheck = JumpCheck.DONE;
-        this.lastWallProgressTick = level.getGameTime();
-        this.relocating = true;
-        commitPillar(chosen);
+        enterStage(Stage.CLIMBING, "DECIDE завершено: колонку стовпа закомічено");
     }
 
     // ================= CLIMBING: ОДИН ШАР піларингу =================
@@ -1171,12 +1189,44 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         return tops;
     }
 
+    /**
+     * v33: у цій колонці стіна не виходить (або в неї не стати) - беремо іншу за тим самим пріоритетом. Іншої нема - пробуємо тут.
+     */
+    private void relocateColumn(ServerLevel level, TowerZoneData zone, Player player, String why) {
+        this.badColumns.add(PlatformScanner.key(this.pillarColumn.getX(), this.pillarColumn.getZ()));
+        BlockPos next = choosePillarColumn(level, zone, playerStanding(level, player));
+        if (next == null) {
+            this.badColumns.clear();
+            next = this.pillarColumn;
+        }
+        final BlockPos chosen = next;
+        EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: " + why + " -> інша колонка " + chosen.toShortString());
+        if (BuildDebug.on()) {
+            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ІНША-КОЛОНКА", () -> why + " | стара=" + BuildDebug.p(this.pillarColumn)
+                    + " нова=" + BuildDebug.p(chosen) + " | " + BuildDebug.mobBrief(this.mob));
+        }
+        this.jumpCheck = JumpCheck.DONE;
+        this.lastWallProgressTick = level.getGameTime();
+        this.relocating = true;
+        commitPillar(chosen);
+    }
+
     // у клітинці top (ноги на стіні) є де стати, і стрибок звідти з розбігом від стовпа долітає до гравця
     private boolean canJumpFromWallTop(ServerLevel level, BlockPos top) {
         if (level.getBlockState(top).isSolid() || level.getBlockState(top.above()).isSolid()) return false;
         BlockPos target = chaseCell();
-        return target != null && GapJumpUtils.jumpFlightFits(this.mob, Math.abs(target.getX() - top.getX()),
-                Math.abs(target.getZ() - top.getZ()), target.getY() - top.getY(), JUMP_REACH_RUNUP_BLOCKS);
+        // v34: розбіг - як його бачить граф шляхів (по прямій від стовпа 1 клітинка, навскоси 0), а не припущені 1.3
+        return target != null && GapJumpUtils.jumpFitsLikeGraph(this.mob, top, target.getX() - top.getX(),
+                target.getZ() - top.getZ(), target.getY() - top.getY(), cell -> isRunUpCell(level, cell));
+    }
+
+    // опора для розбігу позаду верхівки: стовп моба (буде на цій висоті, коли моб підніметься) або те, що вже стоїть
+    private boolean isRunUpCell(ServerLevel level, BlockPos cell) {
+        if (this.pillarColumn != null && cell.getX() == this.pillarColumn.getX() && cell.getZ() == this.pillarColumn.getZ()) {
+            return true;
+        }
+        return level.getBlockState(cell.below()).isSolid() && !level.getBlockState(cell).isSolid()
+                && !level.getBlockState(cell.above()).isSolid();
     }
 
     // та сама клітинка гравця, до якої рахується шлях
@@ -1210,75 +1260,14 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         return true;
     }
 
-    /**
-     * v21/v33: ПЕРЕВІРКА "чи вже можна допригнути до гравця" на поточному шарі ({@link Config#TOWER_JUMP_FIRST}). Просимо свіжий
-     * шлях ({@link EnemyBreak_N_BuildUtils#requestFreshPath}) і чекаємо вердикт не довше за {@link #JUMP_CHECK_MAX_WAIT_TICKS}.
-     * Стіну не чіпаємо: коли з неї вже долетить, її припинено будувати раніше ({@link #wallTopsInReach}), тож вона на рівні ніг -
-     * для A* це сходинка, на яку моб зійде й стрибне. Маршрут є ({@code isPathBlocked == false}) - {@link #canContinueToUse}
-     * зупинить вежу, а Pursuit + GapJumpAssistGoal стрибнуть.
-     *
-     * @return true - можна будувати й стрибати далі; false - чекаємо вердикт (або маршрут уже знайдено)
-     */
-    private boolean tickJumpCheck(ServerLevel level, BlockPos feet) {
-        if (this.jumpCheck == JumpCheck.DONE) return true;
-
-        Vec3 chasePos = PursuitEnemyBehavior.getChasePosition(this.mob);
-        if (chasePos == null) {
-            this.jumpCheck = JumpCheck.DONE;
-            return true;
+    // де гравець стоятиме: на землі - тут; у повітрі - прогноз приземлення, а нема його - останнє місце на землі
+    private BlockPos playerStanding(ServerLevel level, Player player) {
+        if (!player.onGround()) {
+            BlockPos landing = LandingPredictor.predictStanding(level, player);
+            if (landing == null) landing = PlayerVelocityTracker.getLastGroundFeet(player);
+            if (landing != null) return landing;
         }
-
-        if (this.jumpCheck == JumpCheck.PENDING) {
-            int seqBefore = EnemyBreak_N_BuildUtils.getComputeSeq(this.mob);
-            if (EnemyBreak_N_BuildUtils.requestFreshPath(this.mob)) {
-                this.jumpCheckSeq = seqBefore;
-                this.jumpCheckWaitTicks = 0;
-                this.jumpCheck = JumpCheck.WAITING;
-                this.lastJumpProbeTick = this.mob.tickCount;
-                if (BuildDebug.on()) {
-                    BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: PENDING → WAITING", () -> "свіжий A* дозволено; seq_до_проби=" + this.jumpCheckSeq
-                            + " | ноги=" + BuildDebug.p(feet) + " | чекаю нового справжнього обчислення шляху і дивлюсь, чи isPathBlocked стане false");
-                }
-                EnemyBreak_N_BuildUtils.logJumpProbe(this.mob, "TowerClimbGoal[climb]: проба стрибка (Y=" + feet.getY() + ")");
-            } else if (++this.jumpCheckWaitTicks > JUMP_CHECK_MAX_WAIT_TICKS) {
-                this.jumpCheck = JumpCheck.DONE; // бюджет проб вичерпано надовго - не стоїмо, будуємо як звичайно
-                if (BuildDebug.on()) {
-                    BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: DONE (бюджет вичерпано)", () -> "чекав " + this.jumpCheckWaitTicks + " тіків > "
-                            + JUMP_CHECK_MAX_WAIT_TICKS + ": requestFreshPath не дозволили (багато веж одночасно) -> будую стіну як звичайно");
-                }
-                return true;
-            }
-            return false;
-        }
-
-        // WAITING: чекаємо СПРАВЖНЄ обчислення шляху (computeSeq росте лише на новому createPath)
-        if (EnemyBreak_N_BuildUtils.getComputeSeq(this.mob) == this.jumpCheckSeq) {
-            if (++this.jumpCheckWaitTicks > JUMP_CHECK_MAX_WAIT_TICKS) {
-                this.jumpCheck = JumpCheck.DONE;
-                if (BuildDebug.on()) {
-                    BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: DONE (шлях так і не перерахувався)", () -> "чекав " + this.jumpCheckWaitTicks
-                            + " тіків > " + JUMP_CHECK_MAX_WAIT_TICKS + ": seq=" + EnemyBreak_N_BuildUtils.getComputeSeq(this.mob) + " не змінився з " + this.jumpCheckSeq);
-                }
-                return true;
-            }
-            return false;
-        }
-        if (!EnemyBreak_N_BuildUtils.isPathBlocked(this.mob, chasePos)) {
-            if (BuildDebug.on()) {
-                BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "jumpcheck-route", "є", 20, () ->
-                        "ПРОБА-СТРИБКА: свіжий шлях ЗНАЙШОВ маршрут (isPathBlocked=false) - допригнути МОЖНА: більше не будую, вежа зупиниться в canContinueToUse | ноги="
-                                + BuildDebug.p(feet) + " | " + EnemyBreak_N_BuildUtils.debugTrackers(this.mob));
-            }
-            return false; // є маршрут (стрибком) - вежа зупиниться в canContinueToUse(); далі не будуємо
-        }
-        this.jumpCheck = JumpCheck.DONE;
-        if (BuildDebug.on()) {
-            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: DONE (допригнути ще не можна)", () -> "свіжий шлях лишається заблокованим на висоті ноги.y="
-                    + feet.getY() + " -> будую стіну далі | " + EnemyBreak_N_BuildUtils.debugTrackers(this.mob));
-        }
-        EnemyBreak_N_BuildUtils.logJumpProbe(this.mob, "TowerClimbGoal[climb]: з цієї висоти допригнути ще не можна - будую стіну далі (Y="
-                + feet.getY() + ")");
-        return true;
+        return player.getOnPos().above();
     }
 
     /**
@@ -1539,6 +1528,114 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     }
 
     /**
+     * v21/v33: ПЕРЕВІРКА "чи вже можна допригнути до гравця" на поточному шарі ({@link Config#TOWER_JUMP_FIRST}). Просимо свіжий
+     * шлях ({@link EnemyBreak_N_BuildUtils#requestFreshPath}) і чекаємо вердикт не довше за {@link #JUMP_CHECK_MAX_WAIT_TICKS}.
+     * Стіну не чіпаємо: коли з неї вже долетить, її припинено будувати раніше ({@link #wallTopsInReach}), тож вона на рівні ніг -
+     * для A* це сходинка, на яку моб зійде й стрибне. Маршрут є ({@code isPathBlocked == false}) - {@link #canContinueToUse}
+     * зупинить вежу, а Pursuit + GapJumpAssistGoal стрибнуть.
+     *
+     * @return true - можна будувати й стрибати далі; false - чекаємо вердикт (або маршрут уже знайдено)
+     */
+    private boolean tickJumpCheck(ServerLevel level, BlockPos feet) {
+        if (this.jumpCheck == JumpCheck.DONE) return true;
+
+        Vec3 chasePos = PursuitEnemyBehavior.getChasePosition(this.mob);
+        if (chasePos == null) {
+            this.jumpCheck = JumpCheck.DONE;
+            return true;
+        }
+
+        if (this.jumpCheck == JumpCheck.PENDING) {
+            int seqBefore = EnemyBreak_N_BuildUtils.getComputeSeq(this.mob);
+            if (EnemyBreak_N_BuildUtils.requestFreshPath(this.mob)) {
+                this.jumpCheckSeq = seqBefore;
+                this.jumpCheckWaitTicks = 0;
+                this.jumpCheck = JumpCheck.WAITING;
+                this.lastJumpProbeTick = this.mob.tickCount;
+                if (BuildDebug.on()) {
+                    BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: PENDING → WAITING", () -> "свіжий A* дозволено; seq_до_проби=" + this.jumpCheckSeq
+                            + " | ноги=" + BuildDebug.p(feet) + " | чекаю нового справжнього обчислення шляху і дивлюсь, чи isPathBlocked стане false");
+                }
+                EnemyBreak_N_BuildUtils.logJumpProbe(this.mob, "TowerClimbGoal[climb]: проба стрибка (Y=" + feet.getY() + ")");
+            } else if (++this.jumpCheckWaitTicks > JUMP_CHECK_MAX_WAIT_TICKS) {
+                this.jumpCheck = JumpCheck.DONE; // бюджет проб вичерпано надовго - не стоїмо, будуємо як звичайно
+                if (BuildDebug.on()) {
+                    BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: DONE (бюджет вичерпано)", () -> "чекав " + this.jumpCheckWaitTicks + " тіків > "
+                            + JUMP_CHECK_MAX_WAIT_TICKS + ": requestFreshPath не дозволили (багато веж одночасно) -> будую стіну як звичайно");
+                }
+                return true;
+            }
+            return false;
+        }
+
+        // WAITING: чекаємо СПРАВЖНЄ обчислення шляху (computeSeq росте лише на новому createPath)
+        if (EnemyBreak_N_BuildUtils.getComputeSeq(this.mob) == this.jumpCheckSeq) {
+            if (++this.jumpCheckWaitTicks > JUMP_CHECK_MAX_WAIT_TICKS) {
+                this.jumpCheck = JumpCheck.DONE;
+                if (BuildDebug.on()) {
+                    BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: DONE (шлях так і не перерахувався)", () -> "чекав " + this.jumpCheckWaitTicks
+                            + " тіків > " + JUMP_CHECK_MAX_WAIT_TICKS + ": seq=" + EnemyBreak_N_BuildUtils.getComputeSeq(this.mob) + " не змінився з " + this.jumpCheckSeq);
+                }
+                return true;
+            }
+            return false;
+        }
+        if (!EnemyBreak_N_BuildUtils.isPathBlocked(this.mob, chasePos) && routeReachesPlayer(chasePos)) { // v34: лише повний маршрут
+            if (BuildDebug.on()) {
+                BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "jumpcheck-route", "є", 20, () ->
+                        "ПРОБА-СТРИБКА: свіжий шлях ЗНАЙШОВ маршрут (isPathBlocked=false) - допригнути МОЖНА: більше не будую, вежа зупиниться в canContinueToUse | ноги="
+                                + BuildDebug.p(feet) + " | " + EnemyBreak_N_BuildUtils.debugTrackers(this.mob));
+            }
+            return false; // є маршрут (стрибком) - вежа зупиниться в canContinueToUse(); далі не будуємо
+        }
+        this.jumpCheck = JumpCheck.DONE;
+        if (BuildDebug.on()) {
+            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: DONE (допригнути ще не можна)", () -> "повного маршруту до гравця нема на висоті ноги.y="
+                    + feet.getY() + " -> будую стіну далі | " + EnemyBreak_N_BuildUtils.debugTrackers(this.mob));
+        }
+        EnemyBreak_N_BuildUtils.logJumpProbe(this.mob, "TowerClimbGoal[climb]: з цієї висоти допригнути ще не можна - будую стіну далі (Y="
+                + feet.getY() + ")");
+        return true;
+    }
+
+    /**
+     * v32: перша клітинка на рівні тіла (ноги або голова) з непорожньою колізією, або null, якщо крок вільний.
+     */
+    private BlockPos bodyBlocker(ServerLevel level, BlockPos step) {
+        if (!level.getBlockState(step).getCollisionShape(level, step).isEmpty()) {
+            return step;
+        }
+        BlockPos head = step.above();
+        if (!level.getBlockState(head).getCollisionShape(level, head).isEmpty()) {
+            return head;
+        }
+        return null;
+    }
+
+    /**
+     * v32: крок по ДРУГІЙ осі (інша, ніж у primary), якщо там ще є що проходити; інакше null.
+     */
+    private BlockPos alternateHorizontalStep(BlockPos mobPos, BlockPos goal, BlockPos primary) {
+        int dx = goal.getX() - mobPos.getX();
+        int dz = goal.getZ() - mobPos.getZ();
+        boolean primaryIsX = primary.getX() != mobPos.getX();
+        if (primaryIsX) {
+            return dz != 0 ? mobPos.offset(0, 0, Integer.signum(dz)) : null;
+        }
+        return dx != 0 ? mobPos.offset(Integer.signum(dx), 0, 0) : null;
+    }
+
+    /**
+     * v32/v33: стоїмо на місці: без навігації й спринту, MoveControl більше не тягне вперед (як відпустити W). Інерцію гасить
+     * звичайне тертя: швидкість не чіпаємо - раніше разом з нею гасився й нокбек.
+     */
+    private void holdStill() {
+        this.mob.getNavigation().stop();
+        this.mob.setSprinting(false);
+        this.mob.getMoveControl().setWantedPosition(this.mob.getX(), this.mob.getY(), this.mob.getZ(), BRIDGE_WALK_SPEED);
+    }
+
+    /**
      * v32: КОНТРОЛЬОВАНИЙ крок мосту (спільний для {@link Stage#BRIDGE_TO_PLAYER} і {@link Stage#SIDESTEP} на вежі). Моб ходить лише
      * по ВЖЕ поставлених блоках, на постійній висоті (не піднімається й не спускається), без навігації:
      * <ol>
@@ -1613,6 +1710,17 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         // 2) під кроком порожньо - СТОЇМО й ставимо блок
         final BlockPos stepBelow = stepF.below();
         if (!level.getBlockState(stepBelow).isSolid()) {
+            // v34: невисоко - просто сходимо вниз без урону, а не мостимо на тій самій висоті (міст до гравця не чіпаємо).
+            // Якщо в колонці-цілі опора на цій самій висоті (своя вежа) - тримаємо висоту: знизу на неї вже не вилізти.
+            boolean goalAtThisHeight = level.getBlockState(new BlockPos(goalColumn.getX(), mobPos.getY() - 1, goalColumn.getZ())).isSolid();
+            if (!onBridgeStage && !goalAtThisHeight && safeStepDownDepth(level, stepF) > 0) {
+                this.stepDownTarget = stepF;
+                this.stepDownFromY = this.mob.getY();
+                this.stepDownStartTick = this.mob.tickCount;
+                EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: " + tag + " - схожу вниз у " + stepF.toShortString() + " замість моста");
+                walkOnto(stepF);
+                return false;
+            }
             holdStill();
             boolean placed = EnemyBreak_N_BuildUtils.placeBlock(level, stepBelow, this.mob, PlaceReason.BRIDGE_STEP);
             if (placed && onBridgeStage) {
@@ -1640,40 +1748,22 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     }
 
     /**
-     * v32: перша клітинка на рівні тіла (ноги або голова) з непорожньою колізією, або null, якщо крок вільний.
+     * v34: свідомий спуск: ідемо за край у клітинку {@link #stepDownTarget}, нічого не підкладаючи. Закінчується, щойно моб
+     * стоїть нижче (або за {@link #STEP_DOWN_TIMEOUT_TICKS} - тоді далі вирішує звичайна логіка).
+     *
+     * @return true - спуск ще триває
      */
-    private BlockPos bodyBlocker(ServerLevel level, BlockPos step) {
-        if (!level.getBlockState(step).getCollisionShape(level, step).isEmpty()) {
-            return step;
+    private boolean tickStepDown() {
+        if (this.stepDownTarget == null) return false;
+        boolean landed = this.mob.onGround() && this.mob.getY() < this.stepDownFromY - 0.5D;
+        if (landed || this.mob.tickCount - this.stepDownStartTick > STEP_DOWN_TIMEOUT_TICKS) {
+            this.stepDownTarget = null;
+            this.climbPeakFeetY = EnemyBreak_N_BuildUtils.feetCell(this.mob).getY(); // це не зрив
+            return false;
         }
-        BlockPos head = step.above();
-        if (!level.getBlockState(head).getCollisionShape(level, head).isEmpty()) {
-            return head;
-        }
-        return null;
-    }
-
-    /**
-     * v32: крок по ДРУГІЙ осі (інша, ніж у primary), якщо там ще є що проходити; інакше null.
-     */
-    private BlockPos alternateHorizontalStep(BlockPos mobPos, BlockPos goal, BlockPos primary) {
-        int dx = goal.getX() - mobPos.getX();
-        int dz = goal.getZ() - mobPos.getZ();
-        boolean primaryIsX = primary.getX() != mobPos.getX();
-        if (primaryIsX) {
-            return dz != 0 ? mobPos.offset(0, 0, Integer.signum(dz)) : null;
-        }
-        return dx != 0 ? mobPos.offset(Integer.signum(dx), 0, 0) : null;
-    }
-
-    /**
-     * v32/v33: стоїмо на місці: без навігації й спринту, MoveControl більше не тягне вперед (як відпустити W). Інерцію гасить
-     * звичайне тертя: швидкість не чіпаємо - раніше разом з нею гасився й нокбек.
-     */
-    private void holdStill() {
-        this.mob.getNavigation().stop();
-        this.mob.setSprinting(false);
-        this.mob.getMoveControl().setWantedPosition(this.mob.getX(), this.mob.getY(), this.mob.getZ(), BRIDGE_WALK_SPEED);
+        // цільова висота = поточна: MoveControl не пробуватиме застрибнути назад
+        walkOnto(BlockPos.containing(this.stepDownTarget.getX() + 0.5D, this.mob.getY(), this.stepDownTarget.getZ() + 0.5D));
+        return true;
     }
 
     /**
@@ -1901,6 +1991,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         this.failedJumps = 0;
         this.columnTicks = 0;
         this.relocating = false;
+        this.stepDownTarget = null;
         this.badColumns.clear();
         if (this.mob.level() instanceof ServerLevel level) {
             EnemyBreak_N_BuildUtils.cancelMining(level, this.mob);

@@ -83,25 +83,12 @@ public final class EnemyBreak_N_BuildUtils {
     // v19: до якого тіку (mob.tickCount) моб не підстрибує заради хітбокса - після PENDING_MAX_JUMPS невдалих стрибків поспіль.
     private static final Map<Mob, Integer> HITBOX_GIVE_UP_UNTIL = new WeakHashMap<>();
     private static final int PURSUIT_GRACE_PERIOD_TICKS = 30; // 1.5с - скільки часу дається pursuit перш ніж підключати будівництво/копання
+    // v34: паркур, з кінця якого минуло не більше стількох тіків, ще вважаємо "щойно скінченим" (свіжий шлях без grace).
+    private static final int PARKOUR_RECHECK_WINDOW_TICKS = 60;
+    private static final Map<Mob, Integer> PARKOUR_RECHECKED = new WeakHashMap<>();
     private static final Map<Mob, NavCache> NAV_CACHE = new WeakHashMap<>();
-
-    /**
-     * ТИМЧАСОВИЙ DEBUG-ЛОГ: тонка обгортка над {@link PursuitEnemyBehavior#debugMsg} — сама лише
-     * резолвить гравця з моба (через {@link PursuitEnemyBehavior#getTrackedPlayer}), щоб виклики
-     * нижче не тягали Player окремим параметром. Видалити разом з усіма викликами нижче після
-     * завершення тестування копання/будівництва.
-     */
-    static void debugMsg(Mob mob, String msg) {
-        // У файл - ЗАВЖДИ (навіть без відстежуваного гравця) і з тегом моба; в чат - як і раніше, якщо гравець є.
-        if (DebugLog.on(DebugLog.Cat.BUILD)
-                && DebugLog.throttle("bm|" + mob.getId() + "|" + DebugLog.msgKey(msg), DebugLog.msgInterval(msg))) {
-            DebugLog.log(DebugLog.Cat.BUILD, mob, msg);
-        }
-        Player player = PursuitEnemyBehavior.getTrackedPlayer(mob);
-        if (player != null) {
-
-        }
-    }
+    /** Твердість булижника: саме під такі блоки підібрані тіки {@link MiningTierData}. */
+    private static final float COBBLESTONE_HARDNESS = 2.0F;
 
     /**
      * ДЕБАГ: рядок про рішення/результат будівництва, не частіше разу на 500мс на (моб, текст).
@@ -147,36 +134,25 @@ public final class EnemyBreak_N_BuildUtils {
      * Після стількох тіків без виклику {@link #mineBlock} копання починається з нуля (як у гравця, що відпустив кнопку).
      */
     private static final int MINING_IDLE_RESET_TICKS = 5;
-    /**
-     * Твердість булижника: саме під такі блоки підібрані тіки {@link MiningTierData}.
-     */
-    private static final float COBBLESTONE_HARDNESS = 2.0F;
-    /**
-     * v33: найбільший поворот голови за тік: на сусідню грань (90°) - того ж тіку, розворот назад - за два тіки.
-     */
+    /** v33: найбільший поворот голови за тік: на сусідню грань (90°) - того ж тіку, розворот назад - за два тіки. */
     private static final float MAX_HEAD_TURN_PER_TICK = 100.0F;
 
     /**
-     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
+     * ТИМЧАСОВИЙ DEBUG-ЛОГ: тонка обгортка над {@link PursuitEnemyBehavior# debugMsg} — сама лише
+     * резолвить гравця з моба (через {@link PursuitEnemyBehavior#getTrackedPlayer}), щоб виклики
+     * нижче не тягали Player окремим параметром. Видалити разом з усіма викликами нижче після
+     * завершення тестування копання/будівництва.
      */
-    public static int miningTicks(ServerLevel level, BlockPos pos) {
-        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
-        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
-        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
-    }
+    static void debugMsg(Mob mob, String msg) {
+        // У файл - ЗАВЖДИ (навіть без відстежуваного гравця) і з тегом моба; в чат - як і раніше, якщо гравець є.
+        if (DebugLog.on(DebugLog.Cat.BUILD)
+                && DebugLog.throttle("bm|" + mob.getId() + "|" + DebugLog.msgKey(msg), DebugLog.msgInterval(msg))) {
+            DebugLog.log(DebugLog.Cat.BUILD, mob, msg);
+        }
+        Player player = PursuitEnemyBehavior.getTrackedPlayer(mob);
+        if (player != null) {
 
-    public static boolean canOperate(Mob mob) {
-        boolean result = canOperateRaw(mob);
-        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
-        return result;
-    }
-
-    private static boolean canOperateRaw(Mob mob) {
-        if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
-        if (!(mob.level() instanceof ServerLevel level)) return false;
-        if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
-        if (!PursuitEnemyBehavior.isMemoryChasing(mob)) return false;
-        return !PursuitEnemyBehavior.isSearchModeActive(mob);
+        }
     }
 
     /**
@@ -218,6 +194,15 @@ public final class EnemyBreak_N_BuildUtils {
                 dbgGate(mob, "isPathBlocked", DebugLog.Cat.BUILD);
             }
             return false;
+        }
+
+        // v34: паркур скінчився (кулдаун минув) - шлях порахувати наново, і перше ж "заблоковано" вирішальне. Раніше тротлінг
+        // недосяжної цілі плюс grace тримали моба на місці ще ~4 с.
+        Integer parkourEnded = GapJumpAssistGoal.lastActiveTick(mob);
+        if (parkourEnded != null && mob.tickCount - parkourEnded <= PARKOUR_RECHECK_WINDOW_TICKS
+                && !parkourEnded.equals(PARKOUR_RECHECKED.put(mob, parkourEnded))) {
+            invalidatePathCache(mob);
+            tracker.skipGraceOnce();
         }
 
         BlockPos pathTarget = resolvePathTarget(mob, chasePos);
@@ -278,6 +263,29 @@ public final class EnemyBreak_N_BuildUtils {
                     rawHeightBlocked, rawNavBlocked, rawBlockedNow, pastGrace, tracker, cache);
         }
         return pastGrace;
+    }
+
+    public static boolean canOperate(Mob mob) {
+        boolean result = canOperateRaw(mob);
+        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
+        return result;
+    }
+
+    private static boolean canOperateRaw(Mob mob) {
+        if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
+        if (!(mob.level() instanceof ServerLevel level)) return false;
+        if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
+        if (!PursuitEnemyBehavior.isMemoryChasing(mob)) return false;
+        return !PursuitEnemyBehavior.isSearchModeActive(mob);
+    }
+
+    /**
+     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
+     */
+    public static int miningTicks(ServerLevel level, BlockPos pos) {
+        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
+        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
+        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
     }
 
     /**
@@ -780,6 +788,14 @@ public final class EnemyBreak_N_BuildUtils {
         return true;
     }
 
+    /** v33: кидає почате копання (ціль зупинилась) і прибирає тріщини з блока. */
+    public static void cancelMining(ServerLevel level, Mob mob) {
+        Mining mining = MINING.remove(mob);
+        if (mining != null) {
+            level.destroyBlockProgress(mob.getId(), mining.pos, -1);
+        }
+    }
+
     /**
      * v33: копає блок ПОСТУПОВО: кличте щотіку, поки не поверне true (у цей тік блок уже зламано через {@link #breakBlock}).
      * Моб дивиться на блок, махає рукою, на блоці видно тріщини - як у гравця.
@@ -813,13 +829,103 @@ public final class EnemyBreak_N_BuildUtils {
     }
 
     /**
-     * v33: кидає почате копання (ціль зупинилась) і прибирає тріщини з блока.
+     * Повертає закешований (на цей тік, для цієї цілі) {@link Path}, рахуючи {@code createPath()}
+     * лише якщо ще не рахували. Викликається і з {@link #isNavigationBlocked}, і напряму з
+     * {@code PursuitEnemyMeleeBehavior.tick()} — щоб реальний рух ішов по ТОМУ САМОМУ шляху, який
+     * щойно перевірили на прохідність, а не рахував свій окремий виклик createPath() поверх.
      */
-    public static void cancelMining(ServerLevel level, Mob mob) {
-        Mining mining = MINING.remove(mob);
-        if (mining != null) {
-            level.destroyBlockProgress(mob.getId(), mining.pos, -1);
+    public static Path getOrComputePath(Mob mob, Vec3 chasePos) {
+        BlockPos pathTarget = resolvePathTarget(mob, chasePos);
+        NavCache cache = NAV_CACHE.computeIfAbsent(mob, m -> new NavCache());
+
+        // v14 (v18: для БУДЬ-ЯКОГО польоту, не лише паркурового) - у ПОВІТРІ шлях не рахуємо. Поки моб у повітрі, стартова
+        // точка A* (getStart для !onGround) "провалюється" вниз - до ями/землі під розривом, тож шлях виходить про ІНШЕ
+        // місце (часто недосяжний; можливо, ванільна навігація в повітрі взагалі не рахує шлях - це не перевірялось). BuildPath/Dig/TowerClimb/
+        // Pursuit опитують цей метод щотіку й під час польоту теж, лічильник недосяжності ріс, і ПІСЛЯ приземлення
+        // тротлінг (unreachableRecomputeIntervalTicks) віддавав цей застарілий шлях: ланцюжок стрибків обривався, моб
+        // стояв до наступного справжнього перерахунку (~1 с), а сигнал "недосяжно" запускав будівництво. У v14 це було
+        // закрито лише для GapJumpAssistGoal; але так само отруює кеш звичайний гоп на сходинку, падіння й нокбек.
+        // У воді/лаві шлях рахується як і раніше (там createPath() працює).
+        if (!mob.onGround() && !mob.isInWaterOrBubble() && !mob.isInLava()) {
+            if (BuildDebug.on()) {
+                dbgPathSkipAir(mob, cache);
+            }
+            return cache.path;
         }
+
+        // v20: вежа просила свіжий шлях (requestFreshPath) - рівно один справжній перерахунок мимо тіку-кешу й тротлінгу.
+        boolean forced = cache.forceFresh;
+        cache.forceFresh = false;
+
+        if (!forced && cache.tickComputed == mob.tickCount && pathTarget.equals(cache.pathTarget)) {
+            return cache.path;
+        }
+
+        // v12 - ТРОТЛІНГ для недосяжної цілі (той самий пункт "Б", що ми давно узгодили, просто
+        // руки дійшли тільки зараз - виявлено користувачем через лаг: GapJumpNodeEvaluator на
+        // широкому непрохідному розриві щотіку вичерпно обшукує околицю, перш ніж здатися, а
+        // createPath() тут рахувався КОЖЕН тік без винятку, поки моб переслідує - 20 повних
+        // пошуків на секунду замість одного. targetChanged скидає троттлінг одразу: якщо ціль
+        // (округлена до блока) зрушила - стара застигла відповідь може бути геть не про те.
+        boolean targetChanged = !pathTarget.equals(cache.pathTarget);
+        if (!forced && !targetChanged && cache.consecutiveUnreachableTicks > 0) {
+            int interval = recomputeIntervalFor(cache.consecutiveUnreachableTicks);
+            // v18: isPathBlocked/isNavigationBlocked просять свіжий шлях рівно на кінець grace-періоду - інакше вердикт
+            // чекав би на наступне планове обчислення (інтервал із конфігу, до хвилин).
+            int wanted = nextWantedTick(cache);
+            if (wanted != TerraformRules.NO_TICK) {
+                int untilWanted = wanted - cache.lastRealComputeTick;
+                if (untilWanted > 0 && untilWanted < interval) {
+                    interval = untilWanted;
+                }
+            }
+            if (mob.tickCount - cache.lastRealComputeTick < interval) {
+                cache.tickComputed = mob.tickCount; // той самий тік - не рахувати ще раз із getOrComputePath()
+                if (DebugLog.on(DebugLog.Cat.PATH) && DebugLog.throttle("path-skip-" + mob.getId(), 1000L)) {
+                    DebugLog.log(DebugLog.Cat.PATH, mob, "перерахунок шляху ПРОПУЩЕНО (тротлінг недосяжної цілі): недосяжна_підряд="
+                            + cache.consecutiveUnreachableTicks + " інтервал=" + interval + " минуло="
+                            + (mob.tickCount - cache.lastRealComputeTick) + " -> віддаю ЗАСТИГЛИЙ кеш: "
+                            + MobDebug.pathBrief(cache.path));
+                }
+                return cache.path; // та сама (застигла) відповідь, БЕЗ нового createPath()
+            }
+        }
+
+        int prevComputeTick = cache.lastRealComputeTick; // v30: лише для логу (скільки тіків минуло між двома справжніми розрахунками)
+        if (forced) {
+            // v32: ванільний PathNavigation.createPath() НЕ рахує нічого, а віддає НАЯВНИЙ шлях навігатора, поки той не дойдений і ціль
+            // та сама (this.path != null && !isDone() && targets.contains(targetPos)). Тож "свіжа" проба вежі (requestFreshPath) у логах
+            // повертала ТОЙ САМИЙ 3-вузловий шлях (next=2) по ~5 с поспіль і не бачила щойно поставлених блоків мосту. Скидаємо шлях
+            // навігатора ПЕРЕД обчисленням - тоді createPath() гарантовано запускає справжній A*.
+            mob.getNavigation().stop();
+        }
+        Path path = mob.getNavigation().createPath(pathTarget, 0);
+        cache.lastRealComputeTick = mob.tickCount;
+        cache.computeSeq++;
+        cache.consecutiveUnreachableTicks = (path != null && path.canReach()) ? 0 : cache.consecutiveUnreachableTicks + 1;
+
+        // [PATH DEBUG] - лишаю (корисно знайшли не я): тепер спрацьовує лише на СПРАВЖНЬОМУ
+        // обчисленні (не на кожному зверненні з різних місць), тож більше не дублюється з
+        // різними результатами для тієї самої цілі того самого тіку.
+        if (path != null && path.getNodeCount() > 0) {
+            Node end = path.getEndNode();
+            debugMsg(mob, String.format(
+                    "[PATH DEBUG] target=%s canReach=%s nodes=%d endNode=(%d,%d,%d) недосяжна_підряд=%d",
+                    pathTarget, path.canReach(), path.getNodeCount(), end.x, end.y, end.z,
+                    cache.consecutiveUnreachableTicks));
+        }
+
+        cache.tickComputed = mob.tickCount;
+        cache.pathTarget = pathTarget;
+        cache.canReach = path != null && path.canReach();
+        cache.path = path;
+        if (DebugLog.on(DebugLog.Cat.PATH)) {
+            MobDebug.logPathIfChanged(mob, pathTarget, path, cache.consecutiveUnreachableTicks);
+        }
+        if (BuildDebug.on()) {
+            dbgPathCompute(mob, pathTarget, path, forced, targetChanged, prevComputeTick, cache);
+        }
+        return path;
     }
 
     /**
@@ -839,6 +945,22 @@ public final class EnemyBreak_N_BuildUtils {
         mob.setYHeadRot(yaw);
         mob.setXRot(pitch);
         return true;
+    }
+
+    private static boolean isPassableColumn(Level level, BlockPos pos) {
+        return !level.getBlockState(pos).isSolid()
+                && !level.getBlockState(pos.above()).isSolid()
+                && level.getBlockState(pos.below()).isSolid();
+    }
+
+    private static final class Mining {
+        private final BlockPos pos;
+        private int ticks;
+        private int lastTick;
+
+        private Mining(BlockPos pos) {
+            this.pos = pos;
+        }
     }
 
     /**
@@ -963,122 +1085,6 @@ public final class EnemyBreak_N_BuildUtils {
             BuildDebug.placeDone(mob, reason, pos, existing, state, now, expireAt, nextGap == null ? -1 : nextGap, level);
         }
         return true;
-    }
-
-    /**
-     * Повертає закешований (на цей тік, для цієї цілі) {@link Path}, рахуючи {@code createPath()}
-     * лише якщо ще не рахували. Викликається і з {@link #isNavigationBlocked}, і напряму з
-     * {@code PursuitEnemyMeleeBehavior.tick()} — щоб реальний рух ішов по ТОМУ САМОМУ шляху, який
-     * щойно перевірили на прохідність, а не рахував свій окремий виклик createPath() поверх.
-     */
-    public static Path getOrComputePath(Mob mob, Vec3 chasePos) {
-        BlockPos pathTarget = resolvePathTarget(mob, chasePos);
-        NavCache cache = NAV_CACHE.computeIfAbsent(mob, m -> new NavCache());
-
-        // v14 (v18: для БУДЬ-ЯКОГО польоту, не лише паркурового) - у ПОВІТРІ шлях не рахуємо. Поки моб у повітрі, стартова
-        // точка A* (getStart для !onGround) "провалюється" вниз - до ями/землі під розривом, тож шлях виходить про ІНШЕ
-        // місце (часто недосяжний; можливо, ванільна навігація в повітрі взагалі не рахує шлях - це не перевірялось). BuildPath/Dig/TowerClimb/
-        // Pursuit опитують цей метод щотіку й під час польоту теж, лічильник недосяжності ріс, і ПІСЛЯ приземлення
-        // тротлінг (unreachableRecomputeIntervalTicks) віддавав цей застарілий шлях: ланцюжок стрибків обривався, моб
-        // стояв до наступного справжнього перерахунку (~1 с), а сигнал "недосяжно" запускав будівництво. У v14 це було
-        // закрито лише для GapJumpAssistGoal; але так само отруює кеш звичайний гоп на сходинку, падіння й нокбек.
-        // У воді/лаві шлях рахується як і раніше (там createPath() працює).
-        if (!mob.onGround() && !mob.isInWaterOrBubble() && !mob.isInLava()) {
-            if (BuildDebug.on()) {
-                dbgPathSkipAir(mob, cache);
-            }
-            return cache.path;
-        }
-
-        // v20: вежа просила свіжий шлях (requestFreshPath) - рівно один справжній перерахунок мимо тіку-кешу й тротлінгу.
-        boolean forced = cache.forceFresh;
-        cache.forceFresh = false;
-
-        if (!forced && cache.tickComputed == mob.tickCount && pathTarget.equals(cache.pathTarget)) {
-            return cache.path;
-        }
-
-        // v12 - ТРОТЛІНГ для недосяжної цілі (той самий пункт "Б", що ми давно узгодили, просто
-        // руки дійшли тільки зараз - виявлено користувачем через лаг: GapJumpNodeEvaluator на
-        // широкому непрохідному розриві щотіку вичерпно обшукує околицю, перш ніж здатися, а
-        // createPath() тут рахувався КОЖЕН тік без винятку, поки моб переслідує - 20 повних
-        // пошуків на секунду замість одного. targetChanged скидає троттлінг одразу: якщо ціль
-        // (округлена до блока) зрушила - стара застигла відповідь може бути геть не про те.
-        boolean targetChanged = !pathTarget.equals(cache.pathTarget);
-        if (!forced && !targetChanged && cache.consecutiveUnreachableTicks > 0) {
-            int interval = recomputeIntervalFor(cache.consecutiveUnreachableTicks);
-            // v18: isPathBlocked/isNavigationBlocked просять свіжий шлях рівно на кінець grace-періоду - інакше вердикт
-            // чекав би на наступне планове обчислення (інтервал із конфігу, до хвилин).
-            int wanted = nextWantedTick(cache);
-            if (wanted != TerraformRules.NO_TICK) {
-                int untilWanted = wanted - cache.lastRealComputeTick;
-                if (untilWanted > 0 && untilWanted < interval) {
-                    interval = untilWanted;
-                }
-            }
-            if (mob.tickCount - cache.lastRealComputeTick < interval) {
-                cache.tickComputed = mob.tickCount; // той самий тік - не рахувати ще раз із getOrComputePath()
-                if (DebugLog.on(DebugLog.Cat.PATH) && DebugLog.throttle("path-skip-" + mob.getId(), 1000L)) {
-                    DebugLog.log(DebugLog.Cat.PATH, mob, "перерахунок шляху ПРОПУЩЕНО (тротлінг недосяжної цілі): недосяжна_підряд="
-                            + cache.consecutiveUnreachableTicks + " інтервал=" + interval + " минуло="
-                            + (mob.tickCount - cache.lastRealComputeTick) + " -> віддаю ЗАСТИГЛИЙ кеш: "
-                            + MobDebug.pathBrief(cache.path));
-                }
-                return cache.path; // та сама (застигла) відповідь, БЕЗ нового createPath()
-            }
-        }
-
-        int prevComputeTick = cache.lastRealComputeTick; // v30: лише для логу (скільки тіків минуло між двома справжніми розрахунками)
-        if (forced) {
-            // v32: ванільний PathNavigation.createPath() НЕ рахує нічого, а віддає НАЯВНИЙ шлях навігатора, поки той не дойдений і ціль
-            // та сама (this.path != null && !isDone() && targets.contains(targetPos)). Тож "свіжа" проба вежі (requestFreshPath) у логах
-            // повертала ТОЙ САМИЙ 3-вузловий шлях (next=2) по ~5 с поспіль і не бачила щойно поставлених блоків мосту. Скидаємо шлях
-            // навігатора ПЕРЕД обчисленням - тоді createPath() гарантовано запускає справжній A*.
-            mob.getNavigation().stop();
-        }
-        Path path = mob.getNavigation().createPath(pathTarget, 0);
-        cache.lastRealComputeTick = mob.tickCount;
-        cache.computeSeq++;
-        cache.consecutiveUnreachableTicks = (path != null && path.canReach()) ? 0 : cache.consecutiveUnreachableTicks + 1;
-
-        // [PATH DEBUG] - лишаю (корисно знайшли не я): тепер спрацьовує лише на СПРАВЖНЬОМУ
-        // обчисленні (не на кожному зверненні з різних місць), тож більше не дублюється з
-        // різними результатами для тієї самої цілі того самого тіку.
-        if (path != null && path.getNodeCount() > 0) {
-            Node end = path.getEndNode();
-            debugMsg(mob, String.format(
-                    "[PATH DEBUG] target=%s canReach=%s nodes=%d endNode=(%d,%d,%d) недосяжна_підряд=%d",
-                    pathTarget, path.canReach(), path.getNodeCount(), end.x, end.y, end.z,
-                    cache.consecutiveUnreachableTicks));
-        }
-
-        cache.tickComputed = mob.tickCount;
-        cache.pathTarget = pathTarget;
-        cache.canReach = path != null && path.canReach();
-        cache.path = path;
-        if (DebugLog.on(DebugLog.Cat.PATH)) {
-            MobDebug.logPathIfChanged(mob, pathTarget, path, cache.consecutiveUnreachableTicks);
-        }
-        if (BuildDebug.on()) {
-            dbgPathCompute(mob, pathTarget, path, forced, targetChanged, prevComputeTick, cache);
-        }
-        return path;
-    }
-
-    private static boolean isPassableColumn(Level level, BlockPos pos) {
-        return !level.getBlockState(pos).isSolid()
-                && !level.getBlockState(pos.above()).isSolid()
-                && level.getBlockState(pos.below()).isSolid();
-    }
-
-    private static final class Mining {
-        private final BlockPos pos;
-        private int ticks;
-        private int lastTick;
-
-        private Mining(BlockPos pos) {
-            this.pos = pos;
-        }
     }
 
     /**
