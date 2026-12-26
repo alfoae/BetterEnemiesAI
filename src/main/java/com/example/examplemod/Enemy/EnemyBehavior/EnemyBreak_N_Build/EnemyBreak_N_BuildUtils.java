@@ -11,6 +11,8 @@ import com.example.examplemod.debug.MobDebug;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
@@ -138,6 +140,30 @@ public final class EnemyBreak_N_BuildUtils {
     private static final Map<Mob, Long> LAST_PLACE_TICK = new WeakHashMap<>();
     // v21: випадковий розрив (тіків) перед НАСТУПНИМ блоком мосту - перекидається після кожної постановки (4-5 за замовчуванням).
     private static final Map<Mob, Integer> BRIDGE_GAP_TICKS = new WeakHashMap<>();
+
+    // v33: поступове копання (замість миттєвого ламання) - стан по мобу.
+    private static final Map<Mob, Mining> MINING = new WeakHashMap<>();
+    /**
+     * Після стількох тіків без виклику {@link #mineBlock} копання починається з нуля (як у гравця, що відпустив кнопку).
+     */
+    private static final int MINING_IDLE_RESET_TICKS = 5;
+    /**
+     * Твердість булижника: саме під такі блоки підібрані тіки {@link MiningTierData}.
+     */
+    private static final float COBBLESTONE_HARDNESS = 2.0F;
+    /**
+     * v33: найбільший поворот голови за тік: на сусідню грань (90°) - того ж тіку, розворот назад - за два тіки.
+     */
+    private static final float MAX_HEAD_TURN_PER_TICK = 100.0F;
+
+    /**
+     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
+     */
+    public static int miningTicks(ServerLevel level, BlockPos pos) {
+        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
+        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
+        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
+    }
 
     public static boolean canOperate(Mob mob) {
         boolean result = canOperateRaw(mob);
@@ -755,6 +781,191 @@ public final class EnemyBreak_N_BuildUtils {
     }
 
     /**
+     * v33: копає блок ПОСТУПОВО: кличте щотіку, поки не поверне true (у цей тік блок уже зламано через {@link #breakBlock}).
+     * Моб дивиться на блок, махає рукою, на блоці видно тріщини - як у гравця.
+     */
+    public static boolean mineBlock(ServerLevel level, BlockPos pos, Mob mob) {
+        Mining mining = MINING.get(mob);
+        if (mining == null || !mining.pos.equals(pos) || mob.tickCount - mining.lastTick > MINING_IDLE_RESET_TICKS) {
+            cancelMining(level, mob);
+            mining = new Mining(pos.immutable());
+            MINING.put(mob, mining);
+        }
+        if (mining.ticks > 0 && mining.lastTick == mob.tickCount) {
+            return false; // цей тік уже зараховано
+        }
+        mining.lastTick = mob.tickCount;
+        if (!turnHeadTo(mob, Vec3.atCenterOf(pos), false)) {
+            return false; // спершу повернутись до блока
+        }
+        mining.ticks++;
+        int needed = miningTicks(level, pos);
+        if (mining.ticks % 5 == 1) {
+            mob.swing(InteractionHand.MAIN_HAND);
+        }
+        if (mining.ticks < needed) {
+            level.destroyBlockProgress(mob.getId(), pos, mining.ticks * 10 / needed);
+            return false;
+        }
+        cancelMining(level, mob);
+        breakBlock(level, pos, mob);
+        return true;
+    }
+
+    /**
+     * v33: кидає почате копання (ціль зупинилась) і прибирає тріщини з блока.
+     */
+    public static void cancelMining(ServerLevel level, Mob mob) {
+        Mining mining = MINING.remove(mob);
+        if (mining != null) {
+            level.destroyBlockProgress(mob.getId(), mining.pos, -1);
+        }
+    }
+
+    /**
+     * v33: гравець ставить і копає лише те, на що дивиться. Повертає голову моба на {@code target} і каже, чи він уже туди
+     * дивиться. {@code instant} - аварійні постановки (клатч, виступ спуску, підлога під ногами при падінні): ривок мишею.
+     */
+    private static boolean turnHeadTo(Mob mob, Vec3 target, boolean instant) {
+        Vec3 to = target.subtract(mob.getEyePosition());
+        double horizontal = Math.sqrt(to.x * to.x + to.z * to.z);
+        float yaw = horizontal < 1.0E-4D ? mob.getYHeadRot() : (float) (Mth.atan2(to.z, to.x) * (180.0D / Math.PI)) - 90.0F;
+        float pitch = (float) -(Mth.atan2(to.y, horizontal) * (180.0D / Math.PI));
+        double angle = Math.toDegrees(Math.acos(Mth.clamp(mob.getViewVector(1.0F).dot(to.normalize()), -1.0D, 1.0D)));
+        mob.getLookControl().setLookAt(target.x, target.y, target.z, MAX_HEAD_TURN_PER_TICK, 90.0F);
+        if (!instant && angle > MAX_HEAD_TURN_PER_TICK) {
+            return false; // LookControl довертає голову наприкінці тіку
+        }
+        mob.setYHeadRot(yaw);
+        mob.setXRot(pitch);
+        return true;
+    }
+
+    /**
+     * Ставить блок від імені {@code mob}. Перевірки, усі "тихі" (просто нічого не робить,
+     * якщо не пройшли) — знайдені живим тестуванням:
+     * <ol>
+     *   <li>v18: гейт контексту ({@link #placementVeto}) - під час паркур-стрибка нічого, крім клатча, не ставимо;</li>
+     *   <li>НЕ переписує вже існуючий (не-replaceable) блок — {@code canBeReplaced()}, той самий
+     *       критерій, що й у ванільного розміщення, а не вужчий {@code !isSolid()} (який
+     *       пропускав, наприклад, квіти/факели/рейки — вони не "solid", але явно не порожні).</li>
+     *   <li>v21: темп - ПЕРШОЮ перевіркою, і залежить від ПРИЧИНИ ({@link #canPlaceNow}, {@link TerraformRules#placeGapTicks}):
+     *       міст - випадкові 4-5 тіків, вежа/стіна - {@link Config#TOWER_PLACE_DELAY_TICKS}, підлога піларингу - не довше 2 тіків,
+     *       решта - {@link Config#MOB_PLACE_DELAY_TICKS}. Блоки ставляться ПО ОДНОМУ: повертає true лише коли блок реально поставлено.</li>
+     *   <li>{@link #hasAdjacentSolid} — інакше не ставить.</li>
+     *   <li>v19: НЕ у власний хітбокс. Гравець не може поставити блок туди, де стоїть сам; моб теж. Якщо стрибок звільнить
+     *       клітинку (верх клітинки не вище ~1 блока над ногами) - моб підстрибує, і ціль повторює спробу в польоті
+     *       ({@link #retryPendingPlacement}); якщо ні (стіна по голову) - блок відкладається.</li>
+     *   <li>v19: лише те, що моб БАЧИТЬ напряму: промінь від очей до клітинки не мусить упиратись в чужий блок
+     *       ({@link #hasDirectSightOfCell}). Це відсікає, зокрема, блок ПІД опорою, на якій моб стоїть.</li>
+     *   <li>v33: лише туди, куди моб дивиться: великий (понад {@code MAX_HEAD_TURN_PER_TICK}) поворот голови забирає ще тік.</li>
+     * </ol>
+     *
+     * @param reason навіщо ставимо (див. {@link PlaceReason}); потрапляє в лог, і від нього залежить гейт
+     */
+    public static boolean placeBlock(ServerLevel level, BlockPos pos, Mob mob, PlaceReason reason) {
+        long now = level.getGameTime();
+        // v21: темп - найдешевша перевірка, тому ПЕРШОЮ: цілі кличуть placeBlock щотіку, а блок можна не частіше, ніж раз на
+        // кілька тіків (вежа/стіна - towerPlaceDelayTicks, міст - 4-5 тіків). Тиха відмова без запису в лог.
+        if (!canPlaceNow(mob, reason, now)) {
+            if (BuildDebug.on()) {
+                Long lastPlace = LAST_PLACE_TICK.get(mob);
+                BuildDebug.placePace(mob, now, lastPlace == null ? now : lastPlace, requiredGapTicks(mob, reason));
+            }
+            return false;
+        }
+        String veto = placementVeto(mob, reason);
+        if (veto != null) {
+            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА (гейт): " + veto);
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "ГЕЙТ-КОНТЕКСТУ", () -> veto + " | паркур: активний="
+                        + GapJumpAssistGoal.isActive(mob) + " нещодавно=" + isParkourBusy(mob) + " політ_за_планом="
+                        + GapJumpAssistGoal.isFlightOnTrack(mob) + " | " + BuildDebug.mobBrief(mob));
+            }
+            return false;
+        }
+        // ДЕБАГ: кожна "тиха" відмова тепер лишає слід у лозі - раніше placeBlock мовчки робив return.
+        BlockState existing = level.getBlockState(pos);
+        if (!existing.canBeReplaced()) {
+            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: клітинка не замінювана: " + existing);
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "НЕ-ЗАМІННЮВАНА", () -> "стан_у_клітинці=" + BuildDebug.st(existing)
+                        + " (canBeReplaced()=false) | сусіди: " + BuildDebug.adj(level, pos));
+            }
+            return false;
+        }
+        // v26: виступ спуску - ТІЛЬКИ до стіни (бічний сусід): блок на підлозі/стелі без стіни був би "в повітрі" для спуску
+        if (reason == PlaceReason.DROP_LEDGE) {
+            if (!hasWallSupport(level, pos)) {
+                buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: нема стіни збоку (виступ у повітрі заборонений)");
+                if (BuildDebug.on()) {
+                    BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-СТІНИ-ЗБОКУ", () -> "виступ спуску можна лише до бічної стіни | сусіди: "
+                            + BuildDebug.adj(level, pos));
+                }
+                return false;
+            }
+        } else if (!hasAdjacentSolid(level, pos)) {
+            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: нема суміжного isSolid()-блока для опори");
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-ОПОРИ", () -> "жоден із 6 сусідів не isSolid() | сусіди: "
+                        + BuildDebug.adj(level, pos));
+            }
+            return false;
+        }
+
+        // v19 (1): власний хітбокс.
+        if (mobHitboxOverlaps(mob, pos)) {
+            deferForOwnHitbox(mob, pos, reason);
+            return false;
+        }
+        // v19 (2): пряма видимість.
+        if (!hasDirectSightOfCell(level, mob, pos)) {
+            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString()
+                    + ") ВІДМОВА: клітинка не на прямій видимості (між очима моба й нею є блок)");
+            if (BuildDebug.on()) {
+                BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-ПРЯМОЇ-ВИДИМОСТІ", () -> dbgLos(level, mob, pos));
+            }
+            return false;
+        }
+
+        // v33: як гравець - ставимо лише те, на що дивимось (аварійні постановки повертаються миттєво).
+        boolean instant = reason == PlaceReason.CLUTCH || reason == PlaceReason.DROP_LEDGE
+                || reason == PlaceReason.EDGE_CATCH || reason == PlaceReason.BRIDGE_UNDER_MOB;
+        if (!turnHeadTo(mob, Vec3.atCenterOf(pos), instant)) {
+            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") чекаю: ще повертаю голову до клітинки");
+            return false;
+        }
+
+        Block block = DigBlockResolver.getDigBlock(level);
+        BlockState state = block.defaultBlockState();
+
+        level.setBlock(pos, state, 3);
+        level.playSound(null, pos, state.getSoundType().getPlaceSound(), SoundSource.HOSTILE, 1.0F, 1.0F);
+        LAST_PLACE_TICK.put(mob, now);
+        // v21: розрив перед наступним блоком мосту - новий випадковий з [min..max] (щоб ритм не був механічним)
+        BRIDGE_GAP_TICKS.put(mob, TerraformRules.rollBridgeGap(Config.BRIDGE_PLACE_DELAY_MIN_TICKS.get(),
+                Config.BRIDGE_PLACE_DELAY_MAX_TICKS.get(), mob.getRandom().nextDouble()));
+        PendingPlacement pending = PENDING_PLACEMENT.get(mob);
+        if (pending != null && pending.pos.equals(pos)) {
+            PENDING_PLACEMENT.remove(mob);
+        }
+        if (DebugLog.on(DebugLog.Cat.BUILD)) {
+            DebugLog.log(DebugLog.Cat.BUILD, mob, "placeBlock[" + reason + "] ПОСТАВЛЕНО " + state.getBlock().getDescriptionId()
+                    + " у " + pos.toShortString() + " | моб=" + mob.position() + " onGround=" + mob.onGround()
+                    + " паркур_активний=" + GapJumpAssistGoal.isActive(mob)
+                    + " | поруч: " + MobDebug.cellBrief(level, pos));
+        }
+
+        long expireAt = now + (long) Config.PLACED_BLOCK_LIFETIME_SECONDS.get() * 20L;
+        TemporaryBlockData.get(level).track(pos, expireAt, state.getBlock()); // v20: пам'ятаємо, ЩО поставили
+        if (BuildDebug.on()) {
+            Integer nextGap = BRIDGE_GAP_TICKS.get(mob);
+            BuildDebug.placeDone(mob, reason, pos, existing, state, now, expireAt, nextGap == null ? -1 : nextGap, level);
+        }
+        return true;
+    }
+
+    /**
      * Повертає закешований (на цей тік, для цієї цілі) {@link Path}, рахуючи {@code createPath()}
      * лише якщо ще не рахували. Викликається і з {@link #isNavigationBlocked}, і напряму з
      * {@code PursuitEnemyMeleeBehavior.tick()} — щоб реальний рух ішов по ТОМУ САМОМУ шляху, який
@@ -860,119 +1071,14 @@ public final class EnemyBreak_N_BuildUtils {
                 && level.getBlockState(pos.below()).isSolid();
     }
 
-    /**
-     * Ставить блок від імені {@code mob}. Перевірки, усі "тихі" (просто нічого не робить,
-     * якщо не пройшли) — знайдені живим тестуванням:
-     * <ol>
-     *   <li>v18: гейт контексту ({@link #placementVeto}) - під час паркур-стрибка нічого, крім клатча, не ставимо;</li>
-     *   <li>НЕ переписує вже існуючий (не-replaceable) блок — {@code canBeReplaced()}, той самий
-     *       критерій, що й у ванільного розміщення, а не вужчий {@code !isSolid()} (який
-     *       пропускав, наприклад, квіти/факели/рейки — вони не "solid", але явно не порожні).</li>
-     *   <li>v21: темп - ПЕРШОЮ перевіркою, і залежить від ПРИЧИНИ ({@link #canPlaceNow}, {@link TerraformRules#placeGapTicks}):
-     *       міст - випадкові 4-5 тіків, вежа/стіна - {@link Config#TOWER_PLACE_DELAY_TICKS}, підлога піларингу - 1 тік,
-     *       решта - {@link Config#MOB_PLACE_DELAY_TICKS}. Блоки ставляться ПО ОДНОМУ: повертає true лише коли блок реально поставлено.</li>
-     *   <li>{@link #hasAdjacentSolid} — інакше не ставить.</li>
-     *   <li>v19: НЕ у власний хітбокс. Гравець не може поставити блок туди, де стоїть сам; моб теж. Якщо стрибок звільнить
-     *       клітинку (верх клітинки не вище ~1 блока над ногами) - моб підстрибує, і ціль повторює спробу в польоті
-     *       ({@link #retryPendingPlacement}); якщо ні (стіна по голову) - блок відкладається.</li>
-     *   <li>v19: лише те, що моб БАЧИТЬ напряму: промінь від очей до клітинки не мусить упиратись в чужий блок
-     *       ({@link #hasDirectSightOfCell}). Це відсікає, зокрема, блок ПІД опорою, на якій моб стоїть.</li>
-     * </ol>
-     *
-     * @param reason навіщо ставимо (див. {@link PlaceReason}); потрапляє в лог, і від нього залежить гейт
-     */
-    public static boolean placeBlock(ServerLevel level, BlockPos pos, Mob mob, PlaceReason reason) {
-        long now = level.getGameTime();
-        // v21: темп - найдешевша перевірка, тому ПЕРШОЮ: цілі кличуть placeBlock щотіку, а блок можна не частіше, ніж раз на
-        // кілька тіків (вежа/стіна - towerPlaceDelayTicks, міст - 4-5 тіків). Тиха відмова без запису в лог.
-        if (!canPlaceNow(mob, reason, now)) {
-            if (BuildDebug.on()) {
-                Long lastPlace = LAST_PLACE_TICK.get(mob);
-                BuildDebug.placePace(mob, now, lastPlace == null ? now : lastPlace, requiredGapTicks(mob, reason));
-            }
-            return false;
-        }
-        String veto = placementVeto(mob, reason);
-        if (veto != null) {
-            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА (гейт): " + veto);
-            if (BuildDebug.on()) {
-                BuildDebug.placeRefused(mob, reason, pos, "ГЕЙТ-КОНТЕКСТУ", () -> veto + " | паркур: активний="
-                        + GapJumpAssistGoal.isActive(mob) + " нещодавно=" + isParkourBusy(mob) + " політ_за_планом="
-                        + GapJumpAssistGoal.isFlightOnTrack(mob) + " | " + BuildDebug.mobBrief(mob));
-            }
-            return false;
-        }
-        // ДЕБАГ: кожна "тиха" відмова тепер лишає слід у лозі - раніше placeBlock мовчки робив return.
-        BlockState existing = level.getBlockState(pos);
-        if (!existing.canBeReplaced()) {
-            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: клітинка не замінювана: " + existing);
-            if (BuildDebug.on()) {
-                BuildDebug.placeRefused(mob, reason, pos, "НЕ-ЗАМІННЮВАНА", () -> "стан_у_клітинці=" + BuildDebug.st(existing)
-                        + " (canBeReplaced()=false) | сусіди: " + BuildDebug.adj(level, pos));
-            }
-            return false;
-        }
-        // v26: виступ спуску - ТІЛЬКИ до стіни (бічний сусід): блок на підлозі/стелі без стіни був би "в повітрі" для спуску
-        if (reason == PlaceReason.DROP_LEDGE) {
-            if (!hasWallSupport(level, pos)) {
-                buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: нема стіни збоку (виступ у повітрі заборонений)");
-                if (BuildDebug.on()) {
-                    BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-СТІНИ-ЗБОКУ", () -> "виступ спуску можна лише до бічної стіни | сусіди: "
-                            + BuildDebug.adj(level, pos));
-                }
-                return false;
-            }
-        } else if (!hasAdjacentSolid(level, pos)) {
-            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString() + ") ВІДМОВА: нема суміжного isSolid()-блока для опори");
-            if (BuildDebug.on()) {
-                BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-ОПОРИ", () -> "жоден із 6 сусідів не isSolid() | сусіди: "
-                        + BuildDebug.adj(level, pos));
-            }
-            return false;
-        }
+    private static final class Mining {
+        private final BlockPos pos;
+        private int ticks;
+        private int lastTick;
 
-        // v19 (1): власний хітбокс.
-        if (mobHitboxOverlaps(mob, pos)) {
-            deferForOwnHitbox(mob, pos, reason);
-            return false;
+        private Mining(BlockPos pos) {
+            this.pos = pos;
         }
-        // v19 (2): пряма видимість.
-        if (!hasDirectSightOfCell(level, mob, pos)) {
-            buildLog(mob, "placeBlock[" + reason + "](" + pos.toShortString()
-                    + ") ВІДМОВА: клітинка не на прямій видимості (між очима моба й нею є блок)");
-            if (BuildDebug.on()) {
-                BuildDebug.placeRefused(mob, reason, pos, "НЕМАЄ-ПРЯМОЇ-ВИДИМОСТІ", () -> dbgLos(level, mob, pos));
-            }
-            return false;
-        }
-
-        Block block = DigBlockResolver.getDigBlock(level);
-        BlockState state = block.defaultBlockState();
-
-        level.setBlock(pos, state, 3);
-        level.playSound(null, pos, state.getSoundType().getPlaceSound(), SoundSource.HOSTILE, 1.0F, 1.0F);
-        LAST_PLACE_TICK.put(mob, now);
-        // v21: розрив перед наступним блоком мосту - новий випадковий з [min..max] (щоб ритм не був механічним)
-        BRIDGE_GAP_TICKS.put(mob, TerraformRules.rollBridgeGap(Config.BRIDGE_PLACE_DELAY_MIN_TICKS.get(),
-                Config.BRIDGE_PLACE_DELAY_MAX_TICKS.get(), mob.getRandom().nextDouble()));
-        PendingPlacement pending = PENDING_PLACEMENT.get(mob);
-        if (pending != null && pending.pos.equals(pos)) {
-            PENDING_PLACEMENT.remove(mob);
-        }
-        if (DebugLog.on(DebugLog.Cat.BUILD)) {
-            DebugLog.log(DebugLog.Cat.BUILD, mob, "placeBlock[" + reason + "] ПОСТАВЛЕНО " + state.getBlock().getDescriptionId()
-                    + " у " + pos.toShortString() + " | моб=" + mob.position() + " onGround=" + mob.onGround()
-                    + " паркур_активний=" + GapJumpAssistGoal.isActive(mob)
-                    + " | поруч: " + MobDebug.cellBrief(level, pos));
-        }
-
-        long expireAt = now + (long) Config.PLACED_BLOCK_LIFETIME_SECONDS.get() * 20L;
-        TemporaryBlockData.get(level).track(pos, expireAt, state.getBlock()); // v20: пам'ятаємо, ЩО поставили
-        if (BuildDebug.on()) {
-            Integer nextGap = BRIDGE_GAP_TICKS.get(mob);
-            BuildDebug.placeDone(mob, reason, pos, existing, state, now, expireAt, nextGap == null ? -1 : nextGap, level);
-        }
-        return true;
     }
 
     /**

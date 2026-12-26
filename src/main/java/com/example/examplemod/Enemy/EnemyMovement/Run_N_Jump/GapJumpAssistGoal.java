@@ -35,9 +35,8 @@ import java.util.EnumSet;
  *       константою {@code GapJumpPhysics.AIR_CONTROL_SCALE = 0.0} (суто балістичний політ);</li>
  *   <li>відкидання, лід, слайм і мед працюють самі, бо швидкість мобу не перезаписується (виявлення імпульсу,
  *       збереження швидкості на землі й жорстке ведення в польоті прибрано);</li>
- *   <li>єдиний «одноразовий» елемент - невеликий додатковий підштовх на відриві
- *       ({@code GapJumpPhysics.TAKEOFF_EXTRA_BOOST}, лише зі спринтом): зомбі стрибає трохи сильніше за гравця, щоб граф не
- *       втрачав довгі стрибки. Політ після нього ванільний. {@code 0.0} - рівно як гравець.</li>
+ *   <li>додатковий підштовх на відриві ({@code GapJumpPhysics.TAKEOFF_EXTRA_BOOST}) v33 вимкнений ({@code 0.0}): стрибок
+ *       суто ванільний.</li>
  * </ul>
  * Рятувальний стрибок ({@link #tryRescueJump}) лишено: він лікує інше - запізніле передавання керування, а не фізику.
  * <p>
@@ -1198,10 +1197,9 @@ public class GapJumpAssistGoal extends Goal {
                     along, speedAlong, setpoint, this.takeoff, forecast, nominal);
             this.launchPredictedError = prediction == null ? Double.NaN : prediction.touchdown() - geometry.length();
 
-            // ОДНОРАЗОВИЙ додатковий підштовх на відриві (GapJumpPhysics.TAKEOFF_EXTRA_BOOST): зомбі «стрибає трохи сильніше
-            // за гравця», бо інакше граф втрачає довгі стрибки й моб віддає перевагу обходу. Це не ведення: політ далі
-            // ванільний. Додаємо ДО ванільного jumpFromGround() (воно виконається в цьому ж тіку після цілі), уздовж погляду;
-            // лише зі спринтом (для коротких стрибків його відпущено) і лише раз - на першому виклику.
+            // ОДНОРАЗОВИЙ додатковий підштовх на відриві (GapJumpPhysics.TAKEOFF_EXTRA_BOOST; v33: 0.0, тобто вимкнений - блок
+            // нижче тоді не виконується). Якщо увімкнути: додаємо ДО ванільного jumpFromGround() уздовж погляду, лише зі
+            // спринтом і лише раз - на першому виклику.
             if (!this.segNoJump && this.runBoost && GapJumpPhysics.TAKEOFF_EXTRA_BOOST > 0.0 && realDistance > 1.0E-6) {
                 Vec3 v = this.mob.getDeltaMovement();
                 double k = GapJumpPhysics.TAKEOFF_EXTRA_BOOST / realDistance;

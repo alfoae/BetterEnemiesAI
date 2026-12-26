@@ -138,11 +138,10 @@ final class TerraformRules {
     }
 
     /**
-     * v21: мінімальний розрив (тіків) між двома постановками блоків ОДНИМ мобом для підлоги піларингу. Не 0: блоки
-     * ставляться послідовно, у різні тіки, але підлога під ногами у польоті не повинна чекати за стіною - вікно, поки
-     * хітбокс звільнив клітинку, ~6 тіків.
+     * v33: розрив (тіків) перед блоком під ногами в польоті - як у звичайного блока вежі, але не довший за це: вікно, поки
+     * хітбокс звільнив клітинку, ~6 тіків (по діагоналі вміщуються стіна, стіна й підлога: 1-й, 3-й і 5-й тік стрибка).
      */
-    static final int PILLAR_FLOOR_MIN_GAP_TICKS = 1;
+    static final int PILLAR_FLOOR_MIN_GAP_TICKS = 2;
     /**
      * v21: на скільки блоків вище за ноги моба може лежати ціль (клітинка ніг гравця на землі), щоб стрибок до неї ще міг
      * бути можливим: стрибок угору ~1.25 блока + 1 блок, який моб дає собі сам - верхівка власної стіни (на неї можна
@@ -168,7 +167,7 @@ final class TerraformRules {
         return switch (reason) {
             case BRIDGE_STEP, BRIDGE_UNDER_MOB -> Math.max(1, bridgeGap);
             case TOWER_STRUCTURE -> Math.max(1, towerDelay);
-            case PILLAR_FLOOR -> PILLAR_FLOOR_MIN_GAP_TICKS;
+            case PILLAR_FLOOR -> Math.min(PILLAR_FLOOR_MIN_GAP_TICKS, Math.max(1, towerDelay));
             default -> Math.max(0, genericDelay);
         };
     }

@@ -183,6 +183,9 @@ public class BuildPathGoal extends Goal implements BuildGoalDebug {
                 + " моб=" + this.mob.blockPosition());
         this.buildTarget = null;
         this.mob.getNavigation().stop();
+        if (this.mob.level() instanceof ServerLevel level) {
+            EnemyBreak_N_BuildUtils.cancelMining(level, this.mob);
+        }
     }
 
     @Override
@@ -303,6 +306,16 @@ public class BuildPathGoal extends Goal implements BuildGoalDebug {
         }
 
         if (needsClimb(this.buildTarget)) {
+            BlockPos overhead = EnemyBreak_N_BuildUtils.feetCell(this.mob).above(2);
+            if (EnemyBreak_N_BuildUtils.isBreakable(level, overhead)) {
+                // v33: стеля над головою - копаємо поступово (щотіку), стоячи на місці; стрибати під нею марно
+                this.mob.getNavigation().stop();
+                if (EnemyBreak_N_BuildUtils.mineBlock(level, overhead, this.mob) && BuildDebug.on()) {
+                    BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "ПІДЙОМ: СТЕЛЮ-ЗЛАМАНО", () -> "overhead=" + BuildDebug.p(overhead)
+                            + " | " + BuildDebug.mobBrief(this.mob));
+                }
+                return;
+            }
             if (--this.actionCooldown <= 0) {
                 this.actionCooldown = BUILD_ACTION_COOLDOWN_TICKS;
                 handleClimb(level);
@@ -356,20 +369,8 @@ public class BuildPathGoal extends Goal implements BuildGoalDebug {
 
     private void handleClimb(ServerLevel level) {
         BlockPos feet = EnemyBreak_N_BuildUtils.feetCell(this.mob);
-        BlockPos overhead = feet.above(2);
 
-        // Спочатку прибираємо перепону над головою, якщо є ("якщо перекриває блок - ламає") -
-        // інакше стрибок все одно вдариться об стелю і нічого не дасть.
-        if (EnemyBreak_N_BuildUtils.isBreakable(level, overhead)) {
-            EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG BuildPathGoal] climb: ламаю стелю " + overhead); // DEBUG
-            if (BuildDebug.on()) {
-                BuildDebug.event(DebugLog.Cat.BUILD, this.mob, "ПІДЙОМ: ЛАМАЮ-СТЕЛЮ", () -> "overhead=" + BuildDebug.cell(level, overhead) + " ноги="
-                        + BuildDebug.p(feet) + " | " + BuildDebug.mobBrief(this.mob));
-            }
-            EnemyBreak_N_BuildUtils.breakBlock(level, overhead, this.mob);
-            return;
-        }
-
+        // v33: перепону над головою копає tick() (поступово) - сюди доходимо лише з вільним простором над головою.
         // Підкладання блоку під ноги ПІД ЧАС стрибка тепер робить tick() щотіку (див. вище) -
         // тут лишається тільки сам стрибок, і тільки коли моб дійсно стоїть на землі (інакше
         // getJumpControl().jump() посеред польоту нічого не змінює).

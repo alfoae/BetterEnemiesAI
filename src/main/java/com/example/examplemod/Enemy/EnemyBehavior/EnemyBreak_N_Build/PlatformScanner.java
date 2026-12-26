@@ -1,6 +1,7 @@
 package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 
 import com.example.examplemod.Config;
+import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpRays;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 
@@ -8,10 +9,9 @@ import java.util.*;
 
 /**
  * Сканує площу, на якій стоїть гравець: НЕ сітка з фіксованим кроком (могла б пропустити стовп,
- * що стоїть не на її клітинках), а BFS від блока під ногами гравця в 4 сторони — так, як гравець
- * реально ходить. Якщо сусідня колонка порожня, шукає далі в тому ж напрямку ще до
- * {@code maxGapBlocks} клітинок; знайшовши там опору — вважає її з'єднаною (гравець міг
- * перестрибнути розрив) і продовжує BFS вже звідти. Обмежено {@code scanRadius} блоків ВІД
+ * що стоїть не на її клітинках), а BFS від блока під ногами гравця. З кожної знайденої колонки перевіряються ВСІ колонки,
+ * куди гравець може дострибнути з розривом до {@code maxGapBlocks} - прямо й по діагоналі (правило дальності те саме, що
+ * в графі шляхів моба, див. {@link #jumpOffsets}); знайдена опора вважається з'єднаною, і BFS іде вже звідти. Обмежено {@code scanRadius} блоків ВІД
  * САМОГО ГРАВЦЯ (не від поточної клітинки фронту) — інакше ланцюжок дозволених розривів міг би
  * "виповзти" далеко за задуманий ліміт.
  * <p>
@@ -36,35 +36,57 @@ final class PlatformScanner {
         visited.add(startKey);
         frontier.add(playerStandingPos);
 
-        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        List<int[]> offsets = jumpOffsets(maxGapBlocks);
+        // Порожні колонки перевіряються з багатьох сусідів - пам'ятаємо їх (x, висота відліку, z), щоб не читати світ повторно.
+        Set<BlockPos> nothingThere = new HashSet<>();
 
         while (!frontier.isEmpty()) {
             BlockPos current = frontier.poll();
 
-            for (int[] dir : dirs) {
-                for (int step = 1; step <= maxGapBlocks + 1; step++) {
-                    int cx = current.getX() + dir[0] * step;
-                    int cz = current.getZ() + dir[1] * step;
+            for (int[] offset : offsets) {
+                int cx = current.getX() + offset[0];
+                int cz = current.getZ() + offset[1];
 
-                    if (outsideRadius(playerStandingPos, cx, cz, scanRadius)) break;
+                if (outsideRadius(playerStandingPos, cx, cz, scanRadius)) continue;
 
-                    long candidateKey = key(cx, cz);
-                    if (visited.contains(candidateKey)) break; // вже дісталися сюди іншим шляхом
+                long candidateKey = key(cx, cz);
+                if (visited.contains(candidateKey)) continue; // вже дісталися сюди іншим шляхом
 
-                    Integer surfaceY = findStandableY(level, cx, cz, current.getY());
-                    if (surfaceY != null) {
-                        columns.put(candidateKey, surfaceY);
-                        visited.add(candidateKey);
-                        frontier.add(new BlockPos(cx, surfaceY, cz));
-                        break; // з'єдналися - далі в ЦЬОМУ напрямку піде вже наступна ітерація BFS
-                    }
-                    // порожньо - пробуємо на 1 блок далі в тому ж напрямку (в межах maxGapBlocks)
+                BlockPos probe = new BlockPos(cx, current.getY(), cz);
+                if (nothingThere.contains(probe)) continue;
+
+                Integer surfaceY = findStandableY(level, cx, cz, current.getY());
+                if (surfaceY == null) {
+                    nothingThere.add(probe);
+                    continue;
                 }
+                columns.put(candidateKey, surfaceY);
+                visited.add(candidateKey);
+                frontier.add(new BlockPos(cx, surfaceY, cz));
             }
         }
 
         BlockPos full7x7 = find7x7Center(columns, playerStandingPos);
         return new Result(columns, full7x7);
+    }
+
+    /**
+     * Усі зсуви (dx, dz), куди гравець дострибне з розривом до {@code maxGapBlocks}: по прямій це 1..maxGapBlocks+1, по
+     * діагоналі - менше. Правило те саме, що в графі шляхів моба ({@link GapJumpRays}). Відсортовані від ближчих.
+     */
+    private static List<int[]> jumpOffsets(int maxGapBlocks) {
+        double reach = GapJumpRays.maxFlight(maxGapBlocks);
+        int span = maxGapBlocks + 1;
+        List<int[]> offsets = new ArrayList<>();
+        for (int dx = -span; dx <= span; dx++) {
+            for (int dz = -span; dz <= span; dz++) {
+                if ((dx != 0 || dz != 0) && GapJumpRays.flightDistance(Math.abs(dx), Math.abs(dz)) <= reach) {
+                    offsets.add(new int[]{dx, dz});
+                }
+            }
+        }
+        offsets.sort(Comparator.comparingInt(o -> o[0] * o[0] + o[1] * o[1]));
+        return offsets;
     }
 
     private static boolean outsideRadius(BlockPos center, int x, int z, int radius) {

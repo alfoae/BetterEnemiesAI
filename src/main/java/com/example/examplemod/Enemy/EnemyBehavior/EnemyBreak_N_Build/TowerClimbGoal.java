@@ -39,8 +39,8 @@ import java.util.*;
  *       ({@link #TO_7X7_STUCK_TIMEOUT_TICKS}) — якщо навігація все ж не може дійти (не лише
  *       через висоту), не стоїмо вічно, повертаємось до звичайного підйому.</li>
  *   <li>{@link Stage#CLIMBING} — комітнута (x,z)-колонка: піларить вгору, на кожному НОВОМУ
- *       шарі заморожує напрямок до гравця й будує стіну (1 блок кардинально / 3 блоки в куток
- *       по діагоналі — картинка користувача про щілину хітбокса). Перед КОЖНИМ проломом стелі:
+ *       шарі заморожує напрямок до гравця й будує стіну (1 стовпчик кардинально / 2 по
+ *       діагоналі, без кутового). Перед КОЖНИМ проломом стелі:
  *       лава над головою? → {@link Stage#SIDESTEP} в обхід (сусідня колонка без лави); стеля
  *       рівно 1 блок і далі повітря? → хрест-підпора (як в CROSS_AND_DIG) ПЕРЕД ломом. Якщо
  *       зона за час підйому виросла настільки, що поглинула колонку — теж {@link Stage#SIDESTEP}
@@ -54,9 +54,13 @@ import java.util.*;
  * <p>
  * v21, ОДИН ШАР піларингу (стадія CLIMBING): стоїть → ставить стіну з боку гравця ПО ОДНОМУ блоку (темп — {@code towerPlaceDelayTicks},
  * а не кілька за тік) → стрибає → у польоті добудовує стіну на блок угору й ставить блок під ногами (див.
- * {@link #tickPillarGround}, {@link #tickPillarAir}). Якщо до гравця вже можна допригнути ({@link Config#TOWER_JUMP_FIRST}),
- * верхні блоки стіни НЕ ставляться наперед: спершу свіжа проба шляху ({@link #tickJumpCheck}), бо власна стіна по голову
- * закрила б стрибок. Горизонтальний міст ставить блоки із затримкою {@code bridgePlaceDelayMin/MaxTicks} (4-5 тіків).
+ * {@link #tickPillarGround}, {@link #tickPillarAir}). Горизонтальний міст ставить блоки із затримкою
+ * {@code bridgePlaceDelayMin/MaxTicks} (4-5 тіків).
+ * <p>
+ * v33: колонка обирається з пріоритетом "одна стіна" ({@link #choosePillarColumn}), моб стає точно в неї ({@link #settleInColumn});
+ * блок під ноги - лише коли стіна вже 3 блоки ({@link #mayPlacePillarFloor}), не виходить - інша колонка ({@link #relocateColumn}).
+ * Коли з верхівки стіни вже долетить стрибок ({@link Config#TOWER_JUMP_FIRST}, {@link #wallTopsInReach}), стіну припиняємо,
+ * піларимось і сходимо на неї - нічого не ламаючи. Стелю й власні блоки копаємо з часом, а не миттєво.
  * <p>
  * Коли шлях перестає бути заблокованим (мобу вже недалеко) — {@link #canContinueToUse} сам
  * поверне false, і керування чисто (stop/start, не через прапорці) переходить до
@@ -67,16 +71,16 @@ import java.util.*;
  * яка сама заважає ЗВЕРХУ під час підйому), клатч-механіка при падінні.
  * <p>
  * v32: міст став справжнім мостом (лише з землі, лише по вже поставлених блоках, свіжа проба A* після кожного блока), зрив з конструкції
- * повертає у DECIDE, колонка обирається з урахуванням власних залишків, а власну стелю моб ламає одразу (див. {@link #tickBridgeToPlayer},
+ * повертає у DECIDE, колонка обирається з урахуванням власних залишків, а власну стелю моб копає без хреста-підпори (див. {@link #tickBridgeToPlayer},
  * {@link #recoverIfFellOff}, {@link #findNearestPointOutsideFootprint}, {@link #tickPillarGround}).
  */
 public class TowerClimbGoal extends Goal implements BuildGoalDebug {
 
     // v21: ця ціль тепер тікає КОЖЕН ігровий тік (requiresUpdateEveryTick). Раніше ваніль викликала tick() раз на 2 тіки (див.
     // Mob#serverAiStep), тож колишні "10" насправді означали 20 тіків (1 с) між діями - звідси була дуже повільна стіна.
-    // Ламання стелі лишаю у ТОМУ Ж реальному темпі (20 ігрових тіків); темп ПОСТАНОВКИ блоків задає placeBlock
-    // (towerPlaceDelayTicks для вежі/стіни, bridgePlaceDelayMin/MaxTicks для мосту).
-    private static final int BREAK_ACTION_COOLDOWN_TICKS = 20;
+    // Темп ПОСТАНОВКИ блоків задає placeBlock (towerPlaceDelayTicks для вежі/стіни, bridgePlaceDelayMin/MaxTicks для мосту),
+    // темп ламання - EnemyBreak_N_BuildUtils.mineBlock; тут лише пауза між стрибками крізь проламану стелю (CROSS_AND_DIG).
+    private static final int CROSS_JUMP_COOLDOWN_TICKS = 20;
     private static final double NAV_ARRIVE_DIST_SQ = 4.0;
     private static final int WALL_HEIGHT = 2; // "стінку, яка буде мобу по голову"
     // v31: оцінка розбігу на верхівці вежі для ПОПЕРЕДНЬОЇ перевірки дальності стрибка (jumpReachPlausible): 1 клітинка + 0.3 бази, як у
@@ -85,8 +89,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     // Вердикт все одно дає A* зі справжнім розбігом.
     private static final double JUMP_REACH_RUNUP_BLOCKS = 1.3;
     // Наскільки менша складова (dx чи dz) має бути відносно більшої, щоб вважати напрямок
-    // ДІАГОНАЛЬНИМ (два бічні стовпчики стіни, а кутовий - лише за Config.TOWER_WALL_CORNER), а не чисто кардинальним
-    // (1 стовпчик). 0.5 = менша
+    // ДІАГОНАЛЬНИМ (два бічні стовпчики стіни, без кутового), а не чисто кардинальним (1 стовпчик). 0.5 = менша
     // складова хоча б половина більшої.
     private static final double DIAGONAL_RATIO_THRESHOLD = 0.5;
     private static final Direction[] CARDINALS =
@@ -108,8 +111,6 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     private static final double BRIDGE_WALK_SPEED = 1.0D;
     // v32: скільки тіків поспіль хрест-підпора "ще не готова", а жодного блока не ставиться, перш ніж ламати стелю без неї (див. tickPillarGround).
     private static final int CROSS_STUCK_LIMIT_TICKS = 16;
-    // v32: темп ламання власного (тимчасового) блока - майже одразу, а не 20 тіків, як для чужого.
-    private static final int OWN_BLOCK_BREAK_COOLDOWN_TICKS = 4;
     // v32: після бекфолу: скільки тіків чекаємо на землі, поки свіжий шлях побачить маршрут до гравця, перш ніж почати все заново.
     private static final int BRIDGE_LANDING_GRACE_TICKS = 40;
     // v32: якщо зійти з мосту (бекфол) не вдається довше за стільки тіків - здаємось на цей раз і мостимо далі.
@@ -118,6 +119,16 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     private static final int COLUMN_SHAFT_SCAN_HEIGHT = 48;
     // v32: скільки кілець Чебишова ПІСЛЯ першого кільця з вільними колонками ще розглядаємо при виборі колонки стовпа.
     private static final int COLUMN_RING_SPAN = 3;
+    // v33: скільки тіків моб може добиратись і "ставати в колонку", перш ніж обрати іншу.
+    private static final int COLUMN_REACH_TIMEOUT_TICKS = 200;
+    // v33: стільки стрибків поспіль без блока під ногами й без жодного нового блока стіни -> інша колонка.
+    private static final int FAILED_JUMPS_LIMIT = 3;
+    // v33: раніше за це після команди стрибка моб не міг повернутись на ту саму висоту - ще не оцінюємо стрибок.
+    private static final int LANDED_BACK_MIN_TICKS = 8;
+    // v33: придатна колонка - є де стати не далі за стільки блоків по висоті від ніг моба.
+    private static final int COLUMN_STAND_SCAN = 3;
+    // v33: після невдалої спроби стрибнути зі стіни - нова, лише коли гравець перейшов в іншу клітинку або моб вище на стільки.
+    private static final int REACH_RETRY_RISE = 3;
     private final Mob mob;
     private Stage stage = Stage.DECIDE;
     private BlockPos pillarColumn;   // закомітчена (x,z) колонка підйому (Y не використовується)
@@ -127,10 +138,20 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     private int layerY = Integer.MIN_VALUE; // Y, для якого вже заморожений напрямок стіни нижче
     private Direction wallDirA;
     private Direction wallDirB;      // != null лише для діагонального (кутового) випадку
-    private long nextBreakTick;          // v21: game time, раніше якого не ламаємо наступний блок стелі (замість лічильника)
+    private final Set<Long> badColumns = new HashSet<>(); // колонки, де стіна не вийшла
     // v21: стан ОДНОГО шару піларингу (див. tickPillarGround / tickPillarAir).
     private BlockPos takeoffFeet;        // клітинка ніг у момент останньої команди стрибка (від неї росте стіна у польоті)
-    private boolean preExtendBlocked;    // true - стіну в польоті НЕ добудовуємо (на наступному шарі можна допригнути до гравця)
+    private long nextCrossJumpTick;      // game time, раніше якого не стрибаємо крізь проламану стелю (CROSS_AND_DIG)
+    private double layerStandY;          // v33: точна висота ніг, на якій почався шар (нижче - моб падає, а не стрибає)
+    // v33: != null - стіну більше НЕ будуємо: з її верхівки (це клітинки ніг на ній) уже долетить стрибок; сходимо туди.
+    private List<BlockPos> reachWallTops;
+    private int reachStartY;             // Y ніг шару, на якому припинили стіну
+    private BlockPos reachFailedTarget;  // ціль, до якої стрибок зі стіни не вийшов (щоб не пробувати одразу знову)
+    private int reachFailedY;
+    private boolean wallPlacedThisJump;  // чи поставили хоч блок стіни під час поточного стрибка
+    private int failedJumps;             // стрибки поспіль без жодного просування
+    private int columnTicks;             // тіків, поки добираємось і стаємо в колонку
+    private boolean relocating;          // переходимо в іншу колонку: власні залишки стіни на шляху можна копати
     private long jumpIssuedTick = Long.MIN_VALUE / 2; // game time останньої команди стрибка
     private long lastWallProgressTick;   // game time останнього поставленого блока стіни (для "здаюсь і стрибаю без неї")
     private JumpCheck jumpCheck = JumpCheck.DONE;
@@ -269,9 +290,8 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         this.layerY = Integer.MIN_VALUE;
         this.wallDirA = null;
         this.wallDirB = null;
-        this.nextBreakTick = 0;
+        this.nextCrossJumpTick = 0;
         this.takeoffFeet = null;
-        this.preExtendBlocked = false;
         this.jumpIssuedTick = Long.MIN_VALUE / 2;
         this.lastWallProgressTick = 0;
         this.jumpCheck = JumpCheck.DONE;
@@ -281,6 +301,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         this.dbgStopTick = -1;
         this.dbgLanding = null;
         resetV32State();
+        resetWallState();
         EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG TowerClimbGoal] START моб=" + EnemyBreak_N_BuildUtils.feetCell(this.mob));
         if (BuildDebug.on()) {
             BuildDebug.goalStart(this.mob, "TowerClimbGoal", () -> "чому_canUse=" + this.dbgWhy + " | " + BuildDebug.mobBrief(this.mob));
@@ -298,6 +319,9 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG TowerClimbGoal] STOP stage=" + this.stage
                 + " моб=" + EnemyBreak_N_BuildUtils.feetCell(this.mob));
         this.mob.getNavigation().stop();
+        if (this.mob.level() instanceof ServerLevel level) {
+            EnemyBreak_N_BuildUtils.cancelMining(level, this.mob);
+        }
     }
 
     @Override
@@ -360,7 +384,10 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         // стовп починався саме там. "Проекція" з опису - це позиція БІЛЯ ГРАВЦЯ, тому шукаємо
         // відносно гравця; моб сам дійде туди через stepToward() у CLIMBING.
         BlockPos playerPos = player.getOnPos().above();
-        BlockPos exit = findNearestPointOutsideFootprint(level, zone, playerPos);
+        BlockPos here = EnemyBreak_N_BuildUtils.feetCell(this.mob);
+        // v33: уже на своїй вежі за кільцем - лишаємось (посеред підйому не переїжджаємо); інакше - з пріоритетом "одна стіна".
+        BlockPos exit = isOnOwnStructure(level) && !zone.isColumnInsideFootprint(here.getX(), here.getZ())
+                ? here : choosePillarColumn(level, zone, playerPos);
         // Узгоджений фолбек: валідної точки старту нема (заблоковано з усіх боків) - будуємось
         // де стоїмо, а не софтлочимось без дій.
         commitPillar(exit != null ? exit : EnemyBreak_N_BuildUtils.feetCell(this.mob));
@@ -369,7 +396,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         if (BuildDebug.on()) {
             final BlockPos mobFeet = EnemyBreak_N_BuildUtils.feetCell(this.mob);
             BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "DECIDE", () -> "гравець_стоїть(getOnPos+1)=" + BuildDebug.p(playerPos)
-                    + " | ПОШУК старту стовпа: найближча до гравця колонка ЗА кільцем заборони старту (isColumnInsideFootprint=false), радіус пошуку до "
+                    + " | ПОШУК старту стовпа (пріоритет: рівно навпроти гравця, за кільцем заборони), радіус пошуку до "
                     + (Config.TOWER_ZONE_SCAN_RADIUS.get() + Config.TOWER_ZONE_REACH_CAP.get() + 4) + ": "
                     + (exit == null ? "НЕ ЗНАЙДЕНО -> комічу колонку під ногами моба"
                     : "знайдено " + BuildDebug.p(exit) + " на кільці Чебишова r=" + Math.max(Math.abs(exit.getX() - playerPos.getX()),
@@ -421,6 +448,11 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
             this.groundBaseY = this.pillarColumn.getY(); // v32: рівень, з якого ліземо (для виявлення зриву)
         }
         this.layerY = Integer.MIN_VALUE; // форсує заморозку напрямку стіни на найпершому шарі
+        // v33: "стрибок зі стіни" й лічильники належали старій колонці
+        this.reachWallTops = null;
+        this.takeoffFeet = null;
+        this.failedJumps = 0;
+        this.columnTicks = 0;
         if (BuildDebug.on()) {
             BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "КОМІТ-КОЛОНКИ", () -> "запитана_колонка(x,z)=(" + column.getX() + "," + column.getZ()
                     + ") -> pillarColumn=" + BuildDebug.p(this.pillarColumn) + " (Y = ноги моба зараз) | layerY скинуто: напрямок стіни заморожу на найближчому шарі | "
@@ -437,6 +469,8 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
      * {@link #COLUMN_RING_SPAN} наступних і беремо найкращу за оцінкою "відстань² до {@code from} + 0.25 x відстань² до моба" (найближча
      * до зони за Евклідом, зі зсувом у бік моба). Колонки, в шахті яких стоять ВЛАСНІ тимчасові блоки (лог2: "висячий" EDGE_CATCH від
      * першого падіння став стелею над новою колонкою), пропускаються, а якщо інших нема - беремо найкращу з них (стелю тоді зламаємо).
+     * <p>
+     * v33: старт вежі тепер обирає {@link #choosePillarColumn}; цей пошук - для SIDESTEP (найближча точка) і як запасний.
      */
     private BlockPos findNearestPointOutsideFootprint(ServerLevel level, TowerZoneData zone, BlockPos from) {
         int maxRadius = Config.TOWER_ZONE_SCAN_RADIUS.get() + Config.TOWER_ZONE_REACH_CAP.get() + 4;
@@ -480,6 +514,79 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
                             + (dbgBest == null ? "чистої колонки в радіусі пошуку нема, беру цю (стелю зламаю)" : "пропускаю, беру чисту " + BuildDebug.p(dbgBest)));
         }
         return best != null ? best : bestDirty;
+    }
+
+    /**
+     * v33: колонка для вежі з пріоритетом "ОДНА стіна": спершу 4 місця РІВНО на північ/південь/схід/захід від гравця (на кожній
+     * прямій - перша придатна колонка за кільцем), з них найкраща за тією ж оцінкою, що й у
+     * {@link #findNearestPointOutsideFootprint}. Якщо жодне не годиться - чим менше відхилення від прямої, тим краще, а
+     * діагональ (2 стіни) - в останню чергу. Колонки з {@link #badColumns} пропускаються.
+     */
+    private BlockPos choosePillarColumn(ServerLevel level, TowerZoneData zone, BlockPos from) {
+        int maxRadius = Config.TOWER_ZONE_SCAN_RADIUS.get() + Config.TOWER_ZONE_REACH_CAP.get() + 4;
+        BlockPos mobFeet = EnemyBreak_N_BuildUtils.feetCell(this.mob);
+        Set<Long> ownColumns = ownTrackedColumns(level, mobFeet.getY() - 1, mobFeet.getY() + COLUMN_SHAFT_SCAN_HEIGHT);
+        // на власній вежі/мосту "де стати" не перевіряємо: туди дійдемо мостом на цій самій висоті
+        boolean needGround = !isOnOwnStructure(level);
+
+        BlockPos best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (Direction dir : CARDINALS) {
+            for (int d = 1; d <= maxRadius; d++) {
+                BlockPos c = from.relative(dir, d);
+                if (!isUsableColumn(level, zone, c.getX(), c.getZ(), mobFeet.getY(), needGround, ownColumns)) continue;
+                double score = columnScore(from, c.getX(), c.getZ());
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = c;
+                }
+                break; // на цій прямій - лише перша придатна (найближча до гравця)
+            }
+        }
+        if (best != null) return best;
+
+        int bestRank = Integer.MAX_VALUE;
+        for (int dx = -maxRadius; dx <= maxRadius; dx++) {
+            for (int dz = -maxRadius; dz <= maxRadius; dz++) {
+                int off = Math.min(Math.abs(dx), Math.abs(dz));
+                boolean twoWalls = off > 0 && off >= Math.max(Math.abs(dx), Math.abs(dz)) * DIAGONAL_RATIO_THRESHOLD;
+                int rank = twoWalls ? maxRadius + 1 + off : off;
+                int x = from.getX() + dx;
+                int z = from.getZ() + dz;
+                double score = columnScore(from, x, z);
+                if (rank > bestRank || (rank == bestRank && score >= bestScore)) continue;
+                if (!isUsableColumn(level, zone, x, z, mobFeet.getY(), needGround, ownColumns)) continue;
+                bestRank = rank;
+                bestScore = score;
+                best = new BlockPos(x, from.getY(), z);
+            }
+        }
+        return best != null ? best : findNearestPointOutsideFootprint(level, zone, from);
+    }
+
+    private boolean isUsableColumn(ServerLevel level, TowerZoneData zone, int x, int z, int feetY, boolean needGround,
+                                   Set<Long> ownColumns) {
+        long key = PlatformScanner.key(x, z);
+        if (this.badColumns.contains(key) || ownColumns.contains(key) || zone.isColumnInsideFootprint(x, z))
+            return false;
+        if (!needGround) return true;
+        for (int dy = -COLUMN_STAND_SCAN; dy <= COLUMN_STAND_SCAN; dy++) {
+            BlockPos feet = new BlockPos(x, feetY + dy, z);
+            if (level.getBlockState(feet.below()).isSolid() && !level.getBlockState(feet).isSolid()
+                    && !level.getBlockState(feet.above()).isSolid()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // та сама оцінка, що у findNearestPointOutsideFootprint: близько до гравця, зі зсувом у бік моба
+    private double columnScore(BlockPos from, int x, int z) {
+        double dx = x - from.getX();
+        double dz = z - from.getZ();
+        double mdx = (x + 0.5D) - this.mob.getX();
+        double mdz = (z + 0.5D) - this.mob.getZ();
+        return dx * dx + dz * dz + 0.25D * (mdx * mdx + mdz * mdz);
     }
 
     /**
@@ -533,15 +640,15 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         // v21: хрест добудовується по одному блоку, а темп задає placeBlock (towerPlaceDelayTicks) - окремий кулдаун не потрібен.
         if (buildCrossSupportStep(level, center)) return; // ще не все готово
 
-        long now = level.getGameTime();
-        if (now < this.nextBreakTick) return; // ламання/стрибок - у тому ж реальному темпі, що й було
-        this.nextBreakTick = now + BREAK_ACTION_COOLDOWN_TICKS;
-
         BlockPos overhead = center.above(2);
         if (EnemyBreak_N_BuildUtils.isBreakable(level, overhead)) {
-            breakCeilingWithLavaCover(level, overhead);
+            breakCeilingWithLavaCover(level, overhead); // копає щотіку, поки не зламає
             return;
         }
+
+        long now = level.getGameTime();
+        if (now < this.nextCrossJumpTick) return;
+        this.nextCrossJumpTick = now + CROSS_JUMP_COOLDOWN_TICKS;
 
         if (this.mob.onGround()) {
             if (BuildDebug.on()) {
@@ -599,15 +706,19 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
      * ще відомо, що там було). Той самий фолбек з опису: "не зважаючи на те що має обходити,
      * все ж натикається" — коли обійти вже нема з чого (використовується і для 7×7, і як
      * останній fallback у звичайному підйомі, коли обхід не знайшов вільної сусідньої колонки).
+     * <p>
+     * v33: копає поступово - кличте щотіку, поки стеля на місці.
      */
     private void breakCeilingWithLavaCover(ServerLevel level, BlockPos overhead) {
         boolean lavaAbove = isLavaAbove(level, overhead);
+        if (!EnemyBreak_N_BuildUtils.mineBlock(level, overhead, this.mob)) {
+            return; // ще копаємо
+        }
         if (BuildDebug.on()) {
-            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ЛАМАЮ-СТЕЛЮ", () -> "overhead=" + BuildDebug.cell(level, overhead) + " | над_ним="
+            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "СТЕЛЮ-ЗЛАМАНО", () -> "overhead=" + BuildDebug.p(overhead) + " | над_ним="
                     + BuildDebug.cell(level, overhead.above()) + " лава_над_проломом=" + lavaAbove + " | stage=" + this.stage
                     + " | " + BuildDebug.mobBrief(this.mob));
         }
-        EnemyBreak_N_BuildUtils.breakBlock(level, overhead, this.mob);
         if (lavaAbove) {
             EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG TowerClimbGoal] лава над проломом - перекриваю");
             boolean covered = EnemyBreak_N_BuildUtils.placeBlock(level, overhead.above(), this.mob, PlaceReason.HAZARD_COVER);
@@ -715,36 +826,103 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
             return;
         }
 
-        if (!stepToward(level, this.pillarColumn)) return;
+        boolean near = stepToward(level, this.pillarColumn);
 
         // v21: ОДИН ШАР піларингу = НАЗЕМНА фаза (стеля -> проба стрибка -> стіна по одному блоку) -> стрибок -> ПОВІТРЯНА фаза
         // (добудова стіни вгору + блок під ногами). Раніше все це було одним "пакетом дій" раз на 10 викликів tick() (= 20
         // ігрових тіків, бо ваніль тікає ціль раз на 2 тіки), а кілька блоків стіни в одному тіку розбивались об затримку між
         // блоками - тож за шар добудовувався рівно один блок стіни.
-        if (!this.mob.onGround()) {
+        if (near && !this.mob.onGround()) {
             tickPillarAir(level);
             return;
         }
-        tickPillarGround(level, player);
+        // v33: спершу точно в клітинку колонки й по центру - інакше хітбокс заважає стіні, а вежа росте не там, де обрана
+        if (!near || !settleInColumn(level)) {
+            if (++this.columnTicks > COLUMN_REACH_TIMEOUT_TICKS) {
+                relocateColumn(level, zone, player, "не вдається стати в колонку за " + COLUMN_REACH_TIMEOUT_TICKS + " тіків");
+            }
+            return;
+        }
+        this.columnTicks = 0;
+        tickPillarGround(level, player, zone);
+    }
+
+    /**
+     * v33: стати точно в клітинку {@link #pillarColumn} і по центру: пішки по клітинці, а на власній конструкції - тим самим
+     * надійним мостом. Раніше "прибув" означало "ближче 2 блоків": вежа росла не в обраній колонці, а хітбокс зсунутого моба
+     * заважав стіні.
+     *
+     * @return true - моб уже стоїть по центру колонки
+     */
+    private boolean settleInColumn(ServerLevel level) {
+        BlockPos feet = EnemyBreak_N_BuildUtils.feetCell(this.mob);
+        if (feet.getX() == this.pillarColumn.getX() && feet.getZ() == this.pillarColumn.getZ()) {
+            // хітбокс не лізе в сусідню клітинку: дорослий (0.6) - до 0.2 від центра, дитинча (0.3) - до 0.35
+            double tolerance = Math.max(0.1D, 0.5D - this.mob.getBbWidth() / 2.0D);
+            if (Math.abs(this.mob.getX() - (feet.getX() + 0.5D)) <= tolerance
+                    && Math.abs(this.mob.getZ() - (feet.getZ() + 0.5D)) <= tolerance) {
+                this.relocating = false;
+                holdStill();
+                return true;
+            }
+            walkOnto(feet);
+            return false;
+        }
+        if (isOnOwnStructure(level)) {
+            controlledBridgeStep(level, this.pillarColumn, "СТАЮ-В-КОЛОНКУ");
+            return false;
+        }
+        BlockPos step = EnemyBreak_N_BuildUtils.nextHorizontalStep(this.mob, this.pillarColumn);
+        neutralizeHazardIfPlayerPlaced(level, step);
+        neutralizeHazardIfPlayerPlaced(level, step.above());
+        BlockPos under = step.below();
+        if (!level.getBlockState(under).isSolid()
+                && (!level.getFluidState(under).isEmpty() || !level.getBlockState(under.below()).isSolid())) {
+            holdStill(); // яма чи рідина: спершу блок, потім крок (на один блок униз можна просто зійти)
+            EnemyBreak_N_BuildUtils.placeBlock(level, under, this.mob, PlaceReason.BRIDGE_STEP);
+            return false;
+        }
+        walkOnto(level.getBlockState(step).isSolid() ? step.above() : step); // сходинку вгору MoveControl перестрибне
+        return false;
+    }
+
+    /**
+     * v33: у цій колонці стіна не виходить (або в неї не стати) - беремо іншу за тим самим пріоритетом. Іншої нема - пробуємо тут.
+     */
+    private void relocateColumn(ServerLevel level, TowerZoneData zone, Player player, String why) {
+        this.badColumns.add(PlatformScanner.key(this.pillarColumn.getX(), this.pillarColumn.getZ()));
+        BlockPos next = choosePillarColumn(level, zone, player.getOnPos().above());
+        if (next == null) {
+            this.badColumns.clear();
+            next = this.pillarColumn;
+        }
+        final BlockPos chosen = next;
+        EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: " + why + " -> інша колонка " + chosen.toShortString());
+        if (BuildDebug.on()) {
+            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ІНША-КОЛОНКА", () -> why + " | стара=" + BuildDebug.p(this.pillarColumn)
+                    + " нова=" + BuildDebug.p(chosen) + " | " + BuildDebug.mobBrief(this.mob));
+        }
+        this.jumpCheck = JumpCheck.DONE;
+        this.lastWallProgressTick = level.getGameTime();
+        this.relocating = true;
+        commitPillar(chosen);
     }
 
     // ================= CLIMBING: ОДИН ШАР піларингу =================
 
     /**
-     * v21: ПОВІТРЯ під час стрибка піларингу. Блок ПІД ногами (PILLAR_FLOOR) ставить
-     * {@link #ensureFloorUnderneathWhileAirborne} - вона йде першою в {@link #tickClimbing} і має мінімальний розрив у 1 тік, тож
-     * стіна її не стримує. Тут моб, поки летить, добудовує стіну ШАРУ, на який приземлиться, - на один блок угору, по одному
-     * блоку з розривом {@code towerPlaceDelayTicks}. Що не встигло - добудується на землі наступного шару.
+     * v21: ПОВІТРЯ під час стрибка піларингу. Моб добудовує стіну на блок угору (третій блок), по одному з розривом
+     * {@code towerPlaceDelayTicks}. v33: блок ПІД ногами ({@link #ensureFloorUnderneathWhileAirborne}) чекає, поки стіна не буде
+     * 3 блоки ({@link #mayPlacePillarFloor}); не встигли - моб приземлиться назад і стрибне ще раз.
      * <p>
-     * Не робиться, якщо вже на наступному шарі можна допригнути до гравця ({@link #preExtendBlocked}): верхній блок стіни
-     * закрив би цей стрибок, тож його ставимо лише ПІСЛЯ проби ({@link #tickJumpCheck}).
+     * Не робиться, коли з верхівки вже готової стіни можна дострибнути до гравця ({@link #reachWallTops}).
      */
     private void tickPillarAir(ServerLevel level) {
-        if (this.takeoffFeet == null || this.preExtendBlocked) {
+        if (this.takeoffFeet == null || this.reachWallTops != null) {
             if (BuildDebug.on()) {
-                BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "air-skip", (this.takeoffFeet == null) + "|" + this.preExtendBlocked, 20, () ->
-                        "ПОВІТРЯ: стіну наступного шару НЕ добудовую: takeoffFeet=" + BuildDebug.p(this.takeoffFeet) + " preExtendBlocked=" + this.preExtendBlocked
-                                + (this.preExtendBlocked ? " (jump-first: з наступного шару вже можна допригнути - верхній блок стіни закрив би стрибок)"
+                BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "air-skip", (this.takeoffFeet == null) + "|" + (this.reachWallTops != null), 20, () ->
+                        "ПОВІТРЯ: стіну не добудовую: takeoffFeet=" + BuildDebug.p(this.takeoffFeet)
+                                + (this.reachWallTops != null ? " (з верхівки стіни вже можна дострибнути: " + this.reachWallTops + ")"
                                 : " (цей підйом не з піларингу: нокбек/падіння/стрибок не наш)"));
             }
             return;
@@ -759,10 +937,11 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
             return; // не наш стрибок (нокбек тощо)
         }
         if (!EnemyBreak_N_BuildUtils.canPlaceNow(this.mob, PlaceReason.TOWER_STRUCTURE, now)) return;
-        List<BlockPos> airMissing = missingWallCells(level, this.takeoffFeet.above(), true);
+        List<BlockPos> airMissing = missingWallCells(level, this.takeoffFeet.above());
         for (BlockPos cell : airMissing) {
             if (EnemyBreak_N_BuildUtils.placeBlock(level, cell, this.mob, PlaceReason.TOWER_STRUCTURE)) {
                 this.lastWallProgressTick = now;
+                this.wallPlacedThisJump = true;
                 if (BuildDebug.on()) {
                     BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПОВІТРЯ-СТІНА-ПОСТАВЛЕНО", () -> "клітинка=" + BuildDebug.p(cell)
                             + " (стіна шару, на який приземлиться: ноги=" + BuildDebug.p(this.takeoffFeet.above()) + ") бракувало=" + airMissing
@@ -779,29 +958,38 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     }
 
     /**
-     * v21: НАЗЕМНА фаза шару піларингу. Порядок (узгоджено з користувачем): стоїть -> стеля -> [проба "чи вже можна допригнути"]
-     * -> стіна з боку гравця ПО ОДНОМУ блоку (темп задає placeBlock, {@code towerPlaceDelayTicks}) -> стрибок. Блок під ногами
-     * й добудову стіни вгору робить {@link #tickPillarAir} уже у польоті.
+     * v21/v33: НАЗЕМНА фаза шару піларингу: стоїть по центру колонки -> стеля (копає) -> [проба "чи вже можна допригнути"] ->
+     * стіна з боку гравця ПО ОДНОМУ блоку (темп - placeBlock) -> стрибок. Третій блок стіни й блок під ногами - у польоті
+     * ({@link #tickPillarAir}, {@link #ensureFloorUnderneathWhileAirborne}). Коли з верхівки стіни вже долетить стрибок
+     * ({@link #wallTopsInReach}), стіну не будуємо - піларимось і сходимо на неї.
      */
-    private void tickPillarGround(ServerLevel level, Player player) {
+    private void tickPillarGround(ServerLevel level, Player player, TowerZoneData zone) {
         BlockPos feet = EnemyBreak_N_BuildUtils.feetCell(this.mob);
         long now = level.getGameTime();
 
         if (feet.getY() != this.layerY) {
             lockWallDirectionForNewLayer(player);
             beginLayer(feet, now);
+        } else if (this.takeoffFeet != null && now - this.jumpIssuedTick >= LANDED_BACK_MIN_TICKS) {
+            // приземлились назад: блок під ногами не поставився (стіна ще не 3 блоки) - добудовуємо й стрибаємо ще раз
+            this.takeoffFeet = null;
+            this.failedJumps = this.wallPlacedThisJump ? 0 : this.failedJumps + 1;
+            if (this.failedJumps >= FAILED_JUMPS_LIMIT) {
+                relocateColumn(level, zone, player, this.failedJumps + " стрибки поспіль без жодного просування");
+                return;
+            }
         }
 
-        // 1) стеля над головою (як і раніше): лава -> обхід; тонка стеля -> хрест-підпора; інакше ламаємо.
+        // 1) стеля над головою: лава -> обхід; тонка стеля -> хрест-підпора; інакше копаємо.
         BlockPos overhead = feet.above(2);
         if (EnemyBreak_N_BuildUtils.isBreakable(level, overhead)) {
             if (isLavaAbove(level, overhead) && tryAvoidLavaBySidestep(level, overhead)) {
                 return; // пішли в обхід - до лому цього конкретного блоку тут не дійшло
             }
             // v32 (лог2: 17.7 с стояв під власним "висячим" EDGE_CATCH над новою колонкою): стелю, яку поставив САМ моб, хрест-підпорою не
-            // захищаємо - вона й так стоїть у повітрі над його власним стовпом, а ламається одразу. Для чужої стелі хрест лишається, але якщо
-            // він не добудовується ({@link #CROSS_STUCK_LIMIT_TICKS} тіків жодного блока: власний хітбокс заважає плечу, а підскок, який його
-            // звільняє, впирається в саму стелю - глухий кут) - ескалація: ламаємо стелю без нього, а не чекаємо паузу "здаюсь" по 40 тіків.
+            // захищаємо - вона й так стоїть у повітрі над його власним стовпом. Для чужої стелі хрест лишається, але якщо він не
+            // добудовується ({@link #CROSS_STUCK_LIMIT_TICKS} тіків жодного блока: власний хітбокс заважає плечу, а підскок, який його
+            // звільняє, впирається в саму стелю - глухий кут) - ескалація: копаємо стелю без нього, а не чекаємо паузу "здаюсь" по 40 тіків.
             final boolean ownCeiling = TemporaryBlockData.get(level).isTracked(overhead);
             if (!ownCeiling && ceilingIsThinWithAirBeyond(level, overhead)) {
                 if (buildCrossSupportStep(level, feet)) {
@@ -812,7 +1000,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
                     if (BuildDebug.on()) {
                         BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "cross-escalate", String.valueOf(overhead.asLong()), 40, () ->
                                 "ХРЕСТ-ЗАСТРЯГ: " + this.crossStuckTicks + " тіків без жодного поставленого блока (> " + CROSS_STUCK_LIMIT_TICKS
-                                        + ") - хітбокс/стеля не дають добудувати плече -> ЛАМАЮ СТЕЛЮ БЕЗ ХРЕСТА overhead=" + BuildDebug.cell(level, overhead));
+                                        + ") - хітбокс/стеля не дають добудувати плече -> КОПАЮ СТЕЛЮ БЕЗ ХРЕСТА overhead=" + BuildDebug.cell(level, overhead));
                     }
                 } else {
                     this.crossStuckTicks = 0;
@@ -820,25 +1008,15 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
             }
             if (ownCeiling && BuildDebug.on()) {
                 BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "own-ceiling", String.valueOf(overhead.asLong()), 40, () ->
-                        "СТЕЛЯ-ВЛАСНА overhead=" + BuildDebug.cell(level, overhead) + " поставлена самим мобом (TemporaryBlockData) - хрест не потрібен, ламаю майже одразу (кулдаун "
-                                + OWN_BLOCK_BREAK_COOLDOWN_TICKS + "т замість " + BREAK_ACTION_COOLDOWN_TICKS + "т)");
+                        "СТЕЛЯ-ВЛАСНА overhead=" + BuildDebug.cell(level, overhead) + " поставлена самим мобом (TemporaryBlockData) - хрест не потрібен");
             }
-            if (now < this.nextBreakTick) {
-                if (BuildDebug.on()) {
-                    BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "ceil-cd", String.valueOf(overhead.asLong()), 20, () ->
-                            "СТЕЛЯ: чекаю затримку ламання ще " + (this.nextBreakTick - now) + "т (BREAK_ACTION_COOLDOWN=" + BREAK_ACTION_COOLDOWN_TICKS
-                                    + ") overhead=" + BuildDebug.cell(level, overhead));
-                }
-                return;
-            }
-            this.nextBreakTick = now + (ownCeiling ? OWN_BLOCK_BREAK_COOLDOWN_TICKS : BREAK_ACTION_COOLDOWN_TICKS);
-            EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG TowerClimbGoal] climb: ламаю стелю " + overhead);
-            breakCeilingWithLavaCover(level, overhead);
+            this.lastWallProgressTick = now; // копання - це не "стіна не виходить"
+            breakCeilingWithLavaCover(level, overhead); // копає щотіку, поки не зламає
             return;
         }
         this.crossStuckTicks = 0;
 
-        // 2) чи вже можна допригнути до гравця - ДО верхніх блоків стіни (власна стіна по голову закрила б стрибок)
+        // 2) чи вже можна допригнути до гравця
         if (!tickJumpCheck(level, feet)) {
             if (BuildDebug.on()) {
                 BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "jumpcheck-wait", String.valueOf(this.jumpCheck), 20, () ->
@@ -848,40 +1026,44 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
             return;
         }
 
-        // 3) стіна: ПО ОДНОМУ блоку (спершу підлога-розширення, потім ноги, потім голова - для кожного стовпчика).
-        List<BlockPos> missing = missingWallCells(level, feet, true);
-        if (!missing.isEmpty()) {
-            boolean paceOk = EnemyBreak_N_BuildUtils.canPlaceNow(this.mob, PlaceReason.TOWER_STRUCTURE, now);
-            if (paceOk) {
-                for (BlockPos cell : missing) {
-                    if (EnemyBreak_N_BuildUtils.placeBlock(level, cell, this.mob, PlaceReason.TOWER_STRUCTURE)) {
-                        this.lastWallProgressTick = now;
-                        if (BuildDebug.on()) {
-                            BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "СТІНА-ПОСТАВЛЕНО", () -> "клітинка=" + BuildDebug.p(cell) + " бракувало=" + missing
-                                    + " | ноги=" + BuildDebug.p(feet) + " стіна A=" + this.wallDirA + " B=" + this.wallDirB + " | " + BuildDebug.mobBrief(this.mob));
+        // 3) v33: стіну припиняли заради стрибка з неї, але проби нічого не дали (піднялись уже на 2) - повертаємось до стіни
+        if (this.reachWallTops != null && (feet.getY() >= this.reachStartY + 2
+                || this.reachWallTops.stream().noneMatch(top -> canJumpFromWallTop(level, top)))) {
+            leaveReachMode(feet);
+        }
+
+        // 4) стіна: ПО ОДНОМУ блоку (спершу підлога-розширення, потім ноги, потім голова - для кожного стовпчика).
+        if (this.reachWallTops == null) {
+            List<BlockPos> missing = missingWallCells(level, feet);
+            if (!missing.isEmpty()) {
+                boolean paceOk = EnemyBreak_N_BuildUtils.canPlaceNow(this.mob, PlaceReason.TOWER_STRUCTURE, now);
+                if (paceOk) {
+                    for (BlockPos cell : missing) {
+                        if (EnemyBreak_N_BuildUtils.placeBlock(level, cell, this.mob, PlaceReason.TOWER_STRUCTURE)) {
+                            this.lastWallProgressTick = now;
+                            if (BuildDebug.on()) {
+                                BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "СТІНА-ПОСТАВЛЕНО", () -> "клітинка=" + BuildDebug.p(cell) + " бракувало=" + missing
+                                        + " | ноги=" + BuildDebug.p(feet) + " стіна A=" + this.wallDirA + " B=" + this.wallDirB + " | " + BuildDebug.mobBrief(this.mob));
+                            }
+                            return;
                         }
-                        return;
                     }
                 }
-            }
-            if (now - this.lastWallProgressTick <= wallGiveUpTicks()) {
-                if (BuildDebug.on()) {
-                    BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "wall-wait", missing + "|" + paceOk, 20, () ->
-                            "СТІНА-ЧЕКАЮ бракує=" + missing + " | темп_дозволяє_постановку=" + paceOk
-                                    + (paceOk ? " (спроба була, але жодну клітинку не поставлено - див. [PLACE] ВІДМОВА: хітбокс/видимість/опора)" : " (чекаю розрив між блоками)")
-                                    + " | без_прогресу=" + (now - this.lastWallProgressTick) + "т з " + wallGiveUpTicks() + " | ноги=" + BuildDebug.p(feet));
+                if (now - this.lastWallProgressTick <= wallGiveUpTicks()) {
+                    if (BuildDebug.on()) {
+                        BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "wall-wait", missing + "|" + paceOk, 20, () ->
+                                "СТІНА-ЧЕКАЮ бракує=" + missing + " | темп_дозволяє_постановку=" + paceOk
+                                        + (paceOk ? " (спроба була, але жодну клітинку не поставлено - див. [PLACE] ВІДМОВА: хітбокс/видимість/опора)" : " (чекаю розрив між блоками)")
+                                        + " | без_прогресу=" + (now - this.lastWallProgressTick) + "т з " + wallGiveUpTicks() + " | ноги=" + BuildDebug.p(feet));
+                    }
+                    return; // чекаємо темпу / умов постановки - без стіни не стрибаємо
                 }
-                return; // чекаємо темпу / умов постановки (хітбокс, видимість) - не стрибаємо з недобудованою стіною
-            }
-            EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: стіну шару Y=" + feet.getY() + " не вдається добудувати "
-                    + wallGiveUpTicks() + " тіків (лишилось " + missing.size() + ") - стрибаю без неї");
-            if (BuildDebug.on()) {
-                BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "СТІНА-ЗДАЮСЬ", () -> "стіну шару Y=" + feet.getY() + " не вдалось добудувати " + wallGiveUpTicks()
-                        + " тіків; лишилось=" + missing + " -> стрибаю без неї | " + BuildDebug.mobBrief(this.mob));
+                relocateColumn(level, zone, player, "стіна шару Y=" + feet.getY() + " не добудовується, бракує " + missing);
+                return;
             }
         }
 
-        // 4) стіна готова (або добудувати нема як) - стрибок піларингу
+        // 5) стрибок піларингу
         if (now - this.jumpIssuedTick < JUMP_REISSUE_TICKS) {
             if (BuildDebug.on()) {
                 BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "jump-reissue", "чекаю", 20, () ->
@@ -889,15 +1071,22 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
             }
             return;
         }
+        // v33: з верхівки вже готової стіни долетить стрибок -> далі її не будуємо: піларимось і сходимо на неї
+        if (this.reachWallTops == null && Config.TOWER_JUMP_FIRST.get() && mayTryWallJump(feet)) {
+            List<BlockPos> tops = wallTopsInReach(level, feet);
+            if (!tops.isEmpty()) {
+                this.reachWallTops = tops;
+                this.reachStartY = feet.getY();
+                EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: зі стіни вже долетить стрибок - стіну припиняю, піларюсь (Y="
+                        + feet.getY() + ")");
+            }
+        }
         this.takeoffFeet = feet;
-        // Стіну наступного шару наперед (у польоті) НЕ добудовуємо, якщо вже з нього можна допригнути до гравця - див. tickJumpCheck.
-        this.preExtendBlocked = Config.TOWER_JUMP_FIRST.get() && jumpPlausibleFrom(feet.getY() + 1);
+        this.wallPlacedThisJump = false;
         this.jumpIssuedTick = now;
         if (BuildDebug.on()) {
             BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "СТРИБОК-ПІЛАРИНГУ", () -> "ноги(takeoffFeet)=" + BuildDebug.p(feet)
-                    + " | preExtendBlocked=" + this.preExtendBlocked + " (TOWER_JUMP_FIRST=" + Config.TOWER_JUMP_FIRST.get()
-                    + ": true -> стіну наступного шару у польоті НЕ добудовую, бо з нього вже можна допригнути)"
-                    + " | стіна_шару_готова=" + (missing.isEmpty() ? "так" : "НІ, бракує " + missing) + " | " + BuildDebug.mobBrief(this.mob));
+                    + " | стрибок_зі_стіни=" + (this.reachWallTops == null ? "ні" : this.reachWallTops) + " | " + BuildDebug.mobBrief(this.mob));
         }
         com.example.examplemod.debug.HopAudit.noteJumpRequest(this.mob, "TowerClimbGoal.towerJump");
         this.mob.getJumpControl().jump();
@@ -910,7 +1099,10 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         this.lastWallProgressTick = now;
         this.jumpCheckWaitTicks = 0;
         this.takeoffFeet = null;
-        boolean check = Config.TOWER_JUMP_FIRST.get() && jumpPlausibleFrom(feet.getY());
+        this.failedJumps = 0;
+        this.layerStandY = this.mob.getY();
+        // v33: стіну припинили заради стрибка з неї - проба на кожному шарі обов'язкова
+        boolean check = this.reachWallTops != null || (Config.TOWER_JUMP_FIRST.get() && jumpPlausibleFrom(feet.getY()));
         this.jumpCheck = check ? JumpCheck.PENDING : JumpCheck.DONE;
         EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: новий шар Y=" + feet.getY() + " | проба стрибка: " + this.jumpCheck);
         if (BuildDebug.on()) {
@@ -919,7 +1111,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
                 String dxz = tracked == null ? "гравця нема" : "dx(гравець-моб)=" + BuildDebug.f2(tracked.getX() - this.mob.getX())
                         + " dz=" + BuildDebug.f2(tracked.getZ() - this.mob.getZ());
                 return "ноги=" + BuildDebug.p(feet) + " layerY=" + this.layerY + " | замороження напрямку стіни: " + dxz + " -> A=" + this.wallDirA + " B=" + this.wallDirB
-                        + (this.wallDirB != null ? (Config.TOWER_WALL_CORNER.get() ? " (діагональ: 3 стовпчики стіни)" : " (діагональ: 2 бічні стовпчики стіни, без кутового)") : " (пряма: 1 стовпчик стіни)")
+                        + (this.wallDirB != null ? " (діагональ: 2 бічні стовпчики стіни, без кутового)" : " (пряма: 1 стовпчик стіни)")
                         + " | TOWER_JUMP_FIRST=" + Config.TOWER_JUMP_FIRST.get() + " -> проба_стрибка=" + this.jumpCheck
                         + " (PENDING: перед стіною спитаю свіжий шлях, чи вже можна допригнути; DONE: пробу пропускаю)"
                         + " | колонка=" + BuildDebug.p(this.pillarColumn) + " | " + BuildDebug.mobBrief(this.mob);
@@ -946,7 +1138,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     /**
      * v31: чи ВЗАГАЛІ долітає стрибок із верхівки вежі до {@code target} по ГОРИЗОНТАЛІ. Раніше {@link #jumpPlausibleFrom} дивився лише
      * на висоту, тож проба "чи вже можна допригнути" запускалась на КОЖНОМУ шарі, навіть коли гравець за 7-8.6 бл (у логу - усі 15 шарів
-     * із пробою, 12 відповідей "допригнути ще не можна"), і щоразу без потреби ламались власні блоки стіни ({@code openOwnHeadWall}).
+     * із пробою, 12 відповідей "допригнути ще не можна"), і щоразу без потреби ламались власні блоки стіни.
      * <p>
      * Оцінка ОПТИМІСТИЧНА (щоб не відсікти реальний стрибок): розбіг із запасом ({@link #JUMP_REACH_RUNUP_BLOCKS}) і два варіанти відриву:
      * з верхівки стовпа (ноги на {@code feetY}) або зі сходинки стіни - власного блока на рівні ніг, на який моб зійде: вона на
@@ -965,20 +1157,67 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     }
 
     /**
-     * v21: ПЕРЕВІРКА "чи вже можна допригнути до гравця" на поточному шарі ({@link Config#TOWER_JUMP_FIRST}) - ДО того, як стіна
-     * дійде до висоти голови. Власна стіна по голову закриває стрибок (A* бачить її як звичайну перешкоду, а вище за 1 блок
-     * через неї не перестрибнути), тому раніше моб добудовував вежу далі, хоча без стіни допригнути вже було можна. Тепер:
-     * <ol>
-     *   <li>власні ВЕРХНІ блоки стіни, які моб міг поставити наперед (гравець опинився нижче/ближче, поки моб летів),
-     *       прибираються ({@link #openOwnHeadWall});</li>
-     *   <li>просимо свіжий шлях ({@link EnemyBreak_N_BuildUtils#requestFreshPath}) і чекаємо вердикт, не довше за
-     *       {@link #JUMP_CHECK_MAX_WAIT_TICKS}. Нижня частина стіни (на рівні ніг) лишається - для A* це звичайна сходинка
-     *       заввишки 1 блок, на яку можна зійти;</li>
-     *   <li>маршрут є ({@code isPathBlocked == false}) - нічого більше не ставимо: {@link #canContinueToUse} зупинить вежу, а
-     *       Pursuit + GapJumpAssistGoal стрибнуть. Маршруту нема - верхні блоки стіни ставляться як звичайно.</li>
-     * </ol>
+     * v33: верхівки ГОТОВОЇ стіни шару з ногами в {@code feet} (клітинки ніг моба, що стоїть на стіні), з яких уже долетить
+     * стрибок до гравця. Якщо такі є - далі стіну не будуємо. Оцінка попередня: вердикт дає свіжий A* на наступних шарах.
+     */
+    private List<BlockPos> wallTopsInReach(ServerLevel level, BlockPos feet) {
+        List<BlockPos> tops = new ArrayList<>(2);
+        for (BlockPos base : wallBases(feet)) {
+            BlockPos top = base.above(WALL_HEIGHT);
+            if (level.getBlockState(base).isSolid() && level.getBlockState(base.above()).isSolid() && canJumpFromWallTop(level, top)) {
+                tops.add(top);
+            }
+        }
+        return tops;
+    }
+
+    // у клітинці top (ноги на стіні) є де стати, і стрибок звідти з розбігом від стовпа долітає до гравця
+    private boolean canJumpFromWallTop(ServerLevel level, BlockPos top) {
+        if (level.getBlockState(top).isSolid() || level.getBlockState(top.above()).isSolid()) return false;
+        BlockPos target = chaseCell();
+        return target != null && GapJumpUtils.jumpFlightFits(this.mob, Math.abs(target.getX() - top.getX()),
+                Math.abs(target.getZ() - top.getZ()), target.getY() - top.getY(), JUMP_REACH_RUNUP_BLOCKS);
+    }
+
+    // та сама клітинка гравця, до якої рахується шлях
+    private BlockPos chaseCell() {
+        Vec3 chasePos = PursuitEnemyBehavior.getChasePosition(this.mob);
+        return chasePos == null ? null : EnemyBreak_N_BuildUtils.pathTargetCell(this.mob, chasePos);
+    }
+
+    private boolean mayTryWallJump(BlockPos feet) {
+        return this.reachFailedTarget == null || !this.reachFailedTarget.equals(chaseCell())
+                || feet.getY() >= this.reachFailedY + REACH_RETRY_RISE;
+    }
+
+    // проби зі стіни нічого не дали - будуємо стіну далі й поки не пробуємо знову
+    private void leaveReachMode(BlockPos feet) {
+        this.reachFailedTarget = chaseCell();
+        this.reachFailedY = feet.getY();
+        this.reachWallTops = null;
+        EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: зі стіни допригнути не вийшло - будую стіну далі (Y=" + feet.getY() + ")");
+    }
+
+    /**
+     * v33: чи в кожному стовпчику стіни шару з ногами в {@code feet} вже 3 блоки: ноги, голова і ще один над головою.
+     */
+    private boolean wallComplete(ServerLevel level, BlockPos feet) {
+        for (BlockPos base : wallBases(feet)) {
+            for (int k = 0; k <= WALL_HEIGHT; k++) {
+                if (!level.getBlockState(base.above(k)).isSolid()) return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * v21/v33: ПЕРЕВІРКА "чи вже можна допригнути до гравця" на поточному шарі ({@link Config#TOWER_JUMP_FIRST}). Просимо свіжий
+     * шлях ({@link EnemyBreak_N_BuildUtils#requestFreshPath}) і чекаємо вердикт не довше за {@link #JUMP_CHECK_MAX_WAIT_TICKS}.
+     * Стіну не чіпаємо: коли з неї вже долетить, її припинено будувати раніше ({@link #wallTopsInReach}), тож вона на рівні ніг -
+     * для A* це сходинка, на яку моб зійде й стрибне. Маршрут є ({@code isPathBlocked == false}) - {@link #canContinueToUse}
+     * зупинить вежу, а Pursuit + GapJumpAssistGoal стрибнуть.
      *
-     * @return true - можна ставити верхні блоки стіни й стрибати далі; false - чекаємо вердикт (або маршрут уже знайдено)
+     * @return true - можна будувати й стрибати далі; false - чекаємо вердикт (або маршрут уже знайдено)
      */
     private boolean tickJumpCheck(ServerLevel level, BlockPos feet) {
         if (this.jumpCheck == JumpCheck.DONE) return true;
@@ -990,7 +1229,6 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         }
 
         if (this.jumpCheck == JumpCheck.PENDING) {
-            openOwnHeadWall(level, feet);
             int seqBefore = EnemyBreak_N_BuildUtils.getComputeSeq(this.mob);
             if (EnemyBreak_N_BuildUtils.requestFreshPath(this.mob)) {
                 this.jumpCheckSeq = seqBefore;
@@ -1001,8 +1239,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
                     BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРОБА-СТРИБКА: PENDING → WAITING", () -> "свіжий A* дозволено; seq_до_проби=" + this.jumpCheckSeq
                             + " | ноги=" + BuildDebug.p(feet) + " | чекаю нового справжнього обчислення шляху і дивлюсь, чи isPathBlocked стане false");
                 }
-                EnemyBreak_N_BuildUtils.logJumpProbe(this.mob, "TowerClimbGoal[climb]: проба стрибка ПЕРЕД верхніми блоками стіни (Y="
-                        + feet.getY() + ")");
+                EnemyBreak_N_BuildUtils.logJumpProbe(this.mob, "TowerClimbGoal[climb]: проба стрибка (Y=" + feet.getY() + ")");
             } else if (++this.jumpCheckWaitTicks > JUMP_CHECK_MAX_WAIT_TICKS) {
                 this.jumpCheck = JumpCheck.DONE; // бюджет проб вичерпано надовго - не стоїмо, будуємо як звичайно
                 if (BuildDebug.on()) {
@@ -1029,10 +1266,10 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         if (!EnemyBreak_N_BuildUtils.isPathBlocked(this.mob, chasePos)) {
             if (BuildDebug.on()) {
                 BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "jumpcheck-route", "є", 20, () ->
-                        "ПРОБА-СТРИБКА: свіжий шлях ЗНАЙШОВ маршрут (isPathBlocked=false) - допригнути МОЖНА: верхніх блоків стіни не ставлю, вежа зупиниться в canContinueToUse | ноги="
+                        "ПРОБА-СТРИБКА: свіжий шлях ЗНАЙШОВ маршрут (isPathBlocked=false) - допригнути МОЖНА: більше не будую, вежа зупиниться в canContinueToUse | ноги="
                                 + BuildDebug.p(feet) + " | " + EnemyBreak_N_BuildUtils.debugTrackers(this.mob));
             }
-            return false; // є маршрут (стрибком) - вежа зупиниться в canContinueToUse(); верхніх блоків не ставимо
+            return false; // є маршрут (стрибком) - вежа зупиниться в canContinueToUse(); далі не будуємо
         }
         this.jumpCheck = JumpCheck.DONE;
         if (BuildDebug.on()) {
@@ -1042,26 +1279,6 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         EnemyBreak_N_BuildUtils.logJumpProbe(this.mob, "TowerClimbGoal[climb]: з цієї висоти допригнути ще не можна - будую стіну далі (Y="
                 + feet.getY() + ")");
         return true;
-    }
-
-    /**
-     * v21: прибирає власні ВЕРХНІ блоки стіни (на висоті голови) - див. {@link #tickJumpCheck}. Чіпає ЛИШЕ блоки, які поставив
-     * сам моб (TemporaryBlockData): ні природний рельєф, ні блоки гравця не ламаються.
-     */
-    private void openOwnHeadWall(ServerLevel level, BlockPos feet) {
-        TemporaryBlockData temporary = TemporaryBlockData.get(level);
-        for (BlockPos base : wallBases(feet)) {
-            BlockPos head = base.above(WALL_HEIGHT - 1);
-            if (level.getBlockState(head).isSolid() && temporary.isTracked(head)) {
-                EnemyBreak_N_BuildUtils.buildLog(this.mob, "TowerClimbGoal: прибираю власний верхній блок стіни " + head.toShortString()
-                        + " - він закрив би стрибок до гравця");
-                if (BuildDebug.on()) {
-                    BuildDebug.event(DebugLog.Cat.TOWER, this.mob, "ПРИБИРАЮ-ВЛАСНИЙ-ВЕРХНІЙ-БЛОК-СТІНИ", () -> "блок=" + BuildDebug.cell(level, head)
-                            + " (власний тимчасовий) - закрив би стрибок до гравця | ноги=" + BuildDebug.p(feet));
-                }
-                EnemyBreak_N_BuildUtils.breakBlock(level, head, this.mob);
-            }
-        }
     }
 
     /**
@@ -1163,7 +1380,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         double smaller = Math.min(absDx, absDz);
         if (smaller >= bigger * DIAGONAL_RATIO_THRESHOLD) {
             this.wallDirA = ns;
-            this.wallDirB = ew; // діагональ - два бічні стовпчики (кутовий - лише якщо Config.TOWER_WALL_CORNER, див. wallBases)
+            this.wallDirB = ew; // діагональ - два бічні стовпчики, без кутового
         } else if (absDx >= absDz) {
             this.wallDirA = ew;
             this.wallDirB = null;
@@ -1175,23 +1392,15 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
 
     /**
      * Опорні клітинки стовпчиків стіни для шару з ногами в {@code feet}: 1 клітинка з боку гравця (кардинальний випадок) або 2
-     * (обидва кардинальні) для діагоналі.
-     * <p>
-     * v31: КУТОВИЙ стовпчик діагоналі ({@code feet + A + B}) за замовчуванням НЕ будується ({@link Config#TOWER_WALL_CORNER} = false).
-     * Раніше він ішов ОСТАННІМ у списку, коли обидва бічні стовпчики вже стояли й закривали йому грані з боку очей моба, тож
-     * {@code hasDirectSightOfCell} майже завжди відмовляв (лог: 13 разів СТІНА-ЗДАЮСЬ і 1204 відмови НЕМАЄ-ПРЯМОЇ-ВИДИМОСТІ за ~3 хв),
-     * кожен шар чекав ~32 тіки даремно, а зламаний власний блок кута (openOwnHeadWall) повернути було неможливо. Ціна відмови від кута -
-     * між двома бічними стовпчиками лишається діагональна щілина, крізь яку може "виглядати" ребро хітбокса моба.
+     * (обидва кардинальні) для діагоналі. Кутового стовпчика нема (v33: прибраний і з конфігу) - між двома бічними лишається
+     * діагональна щілина, тому колонку й обираємо по можливості навпроти гравця ({@link #choosePillarColumn}).
      */
     private List<BlockPos> wallBases(BlockPos feet) {
-        List<BlockPos> bases = new ArrayList<>(3);
+        List<BlockPos> bases = new ArrayList<>(2);
         if (this.wallDirA == null) return bases;
         bases.add(feet.relative(this.wallDirA));
         if (this.wallDirB != null) {
             bases.add(feet.relative(this.wallDirB));
-            if (Config.TOWER_WALL_CORNER.get()) {
-                bases.add(feet.relative(this.wallDirA).relative(this.wallDirB));
-            }
         }
         return bases;
     }
@@ -1206,14 +1415,12 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
      * продовжуємо підлогу вбік ({@code base.below()}), і лише ПОТІМ будуємо стіну на ній.
      * <p>
      * Пропускаються клітинки: де вже є solid-блок; зайняті чимось не-замінюваним (факел тощо); без суміжної опори (вони
-     * з'являться в наступних викликах, щойно нижня клітинка стовпчика буде поставлена). {@code allowHead == false} ховає верхні
-     * клітинки (на висоті голови) - їх не можна ставити, поки не відома відповідь проби стрибка ({@link #tickJumpCheck}).
+     * з'являться в наступних викликах, щойно нижня клітинка стовпчика буде поставлена).
      */
-    private List<BlockPos> missingWallCells(ServerLevel level, BlockPos feet, boolean allowHead) {
+    private List<BlockPos> missingWallCells(ServerLevel level, BlockPos feet) {
         List<BlockPos> out = new ArrayList<>(4);
         for (BlockPos base : wallBases(feet)) {
             for (int k = 0; k <= WALL_HEIGHT; k++) { // k=0 - підлога-розширення, 1..WALL_HEIGHT - ноги ... голова
-                if (k == WALL_HEIGHT && !allowHead) continue;
                 BlockPos cell = k == 0 ? base.below() : base.above(k - 1);
                 BlockState state = level.getBlockState(cell);
                 if (state.isSolid()) continue;
@@ -1336,7 +1543,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
      * по ВЖЕ поставлених блоках, на постійній висоті (не піднімається й не спускається), без навігації:
      * <ol>
      *   <li>немає опори під самим мобом (стоїть краєм хітбокса) - спершу вона ({@link PlaceReason#BRIDGE_UNDER_MOB});</li>
-     *   <li>на рівні тіла в клітинці кроку є перепона - це власні залишки стіни вежі: ламаємо одразу; інша вісь - якщо не ламається;</li>
+     *   <li>на рівні тіла в клітинці кроку є перепона - це власні залишки стіни вежі: копаємо; інша вісь - якщо не ламається;</li>
      *   <li>під кроком порожньо - моб СТОЇТЬ і ставить блок ({@link PlaceReason#BRIDGE_STEP}, темп 4-5 тіків); ступити, поки блок не стоїть, не можна;</li>
      *   <li>блок стоїть - моб іде пішки на ЦЕНТР клітинки кроку ({@link #walkOnto}).</li>
      * </ol>
@@ -1349,12 +1556,11 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
             holdStill();
             return true;
         }
-        final long now = level.getGameTime();
         final TemporaryBlockData temporary = TemporaryBlockData.get(level);
         final boolean onBridgeStage = this.stage == Stage.BRIDGE_TO_PLAYER;
-        // Власні блоки на шляху ламаємо лише в мосту/сайдстепі (там це залишки стіни вежі). У CLIMBING (повернення до колонки після нокбеку)
-        // клітинка на шляху може бути самим стовпом - його не руйнуємо: обхід по іншій осі або стоїмо.
-        final boolean allowBreakOwn = onBridgeStage || this.stage == Stage.SIDESTEP;
+        // Власні блоки на шляху копаємо лише в мосту/сайдстепі й при переході в іншу колонку (там це залишки стіни вежі). Інакше в
+        // CLIMBING (повернення після нокбеку) клітинка на шляху може бути самим стовпом - його не руйнуємо: обхід або стоїмо.
+        final boolean allowBreakOwn = onBridgeStage || this.stage == Stage.SIDESTEP || this.relocating;
 
         // 0) опора під самим мобом
         final BlockPos under = mobPos.below();
@@ -1383,15 +1589,11 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         if (blocker != null) {
             final BlockPos dbgBlocker = blocker;
             if (allowBreakOwn && temporary.isTracked(blocker) && EnemyBreak_N_BuildUtils.isBreakable(level, blocker)) {
-                if (now >= this.nextBreakTick) {
-                    this.nextBreakTick = now + OWN_BLOCK_BREAK_COOLDOWN_TICKS;
-                    if (BuildDebug.on()) {
-                        BuildDebug.event(DebugLog.Cat.TOWER, this.mob, tag + "-ЛАМАЮ-ВЛАСНУ-ПЕРЕПОНУ", () -> "на шляху кроку " + BuildDebug.p(goal)
-                                + ": " + BuildDebug.cell(level, dbgBlocker) + " (власний тимчасовий блок - залишок стіни вежі) | " + BuildDebug.mobBrief(this.mob));
-                    }
-                    EnemyBreak_N_BuildUtils.breakBlock(level, blocker, this.mob);
-                }
                 holdStill();
+                if (EnemyBreak_N_BuildUtils.mineBlock(level, blocker, this.mob) && BuildDebug.on()) {
+                    BuildDebug.event(DebugLog.Cat.TOWER, this.mob, tag + "-ЗЛАМАВ-ВЛАСНУ-ПЕРЕПОНУ", () -> "на шляху кроку " + BuildDebug.p(goal)
+                            + ": " + BuildDebug.p(dbgBlocker) + " (власний тимчасовий блок - залишок стіни вежі) | " + BuildDebug.mobBrief(this.mob));
+                }
                 return false;
             }
             BlockPos alt = alternateHorizontalStep(mobPos, goal, step);
@@ -1465,15 +1667,13 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     }
 
     /**
-     * v32: стоїмо на місці: без навігації, без спринту, горизонтальну інерцію гасимо (щоб не з'їхати з краю свіжого блока).
+     * v32/v33: стоїмо на місці: без навігації й спринту, MoveControl більше не тягне вперед (як відпустити W). Інерцію гасить
+     * звичайне тертя: швидкість не чіпаємо - раніше разом з нею гасився й нокбек.
      */
     private void holdStill() {
         this.mob.getNavigation().stop();
         this.mob.setSprinting(false);
-        Vec3 v = this.mob.getDeltaMovement();
-        if (this.mob.onGround() && (Math.abs(v.x) > 0.02D || Math.abs(v.z) > 0.02D)) {
-            this.mob.setDeltaMovement(v.x * 0.3D, v.y, v.z * 0.3D);
-        }
+        this.mob.getMoveControl().setWantedPosition(this.mob.getX(), this.mob.getY(), this.mob.getZ(), BRIDGE_WALK_SPEED);
     }
 
     /**
@@ -1515,7 +1715,9 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         }
         if (horizontalDistSq < 0.25D) {
             // Моб рівно над ціллю посадки (гравець зсунувся, поки мостили): під ним власний блок мосту - прибираємо опору, і він провалиться.
-            if (EnemyBreak_N_BuildUtils.breakOwnTemporaryBlock(level, mobPos.below(), this.mob)) {
+            if (TemporaryBlockData.get(level).isTracked(mobPos.below())) {
+                holdStill();
+                EnemyBreak_N_BuildUtils.mineBlock(level, mobPos.below(), this.mob); // копає; зламає - провалиться
                 return;
             }
             BlockPos open = adjacentColumnWithoutFloor(level, mobPos);
@@ -1675,9 +1877,8 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         this.layerY = Integer.MIN_VALUE;
         this.wallDirA = null;
         this.wallDirB = null;
-        this.nextBreakTick = 0;
+        this.nextCrossJumpTick = 0;
         this.takeoffFeet = null;
-        this.preExtendBlocked = false;
         this.jumpIssuedTick = Long.MIN_VALUE / 2;
         this.lastWallProgressTick = 0;
         this.jumpCheck = JumpCheck.DONE;
@@ -1685,10 +1886,25 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         this.jumpCheckWaitTicks = 0;
         this.dbgLanding = null;
         resetV32State();
+        resetWallState();
         this.mob.getNavigation().stop();
         EnemyBreak_N_BuildUtils.clearPlacementState(this.mob);
         EnemyBreak_N_BuildUtils.invalidatePathCache(this.mob);
         enterStage(Stage.DECIDE, why);
+    }
+
+    // v33: стан стіни й колонок - для нового заходу вежі (start і скидання після зриву).
+    private void resetWallState() {
+        this.reachWallTops = null;
+        this.reachFailedTarget = null;
+        this.wallPlacedThisJump = false;
+        this.failedJumps = 0;
+        this.columnTicks = 0;
+        this.relocating = false;
+        this.badColumns.clear();
+        if (this.mob.level() instanceof ServerLevel level) {
+            EnemyBreak_N_BuildUtils.cancelMining(level, this.mob);
+        }
     }
 
     private void resetV32State() {
@@ -1744,6 +1960,13 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     private void ensureFloorUnderneathWhileAirborne(ServerLevel level) {
         boolean pillaring = this.stage == Stage.CLIMBING || this.stage == Stage.CROSS_AND_DIG;
         boolean allowFloor = EnemyBreak_N_BuildUtils.allowAirborneFloor(this.mob, pillaring);
+        if (allowFloor && this.stage == Stage.CLIMBING && !mayPlacePillarFloor(level)) {
+            if (BuildDebug.on()) {
+                BuildDebug.change(DebugLog.Cat.TOWER, this.mob, "air-floor", "чекаю-стіну", 10, () ->
+                        "ПІДЛОГА-У-ПОВІТРІ: чекаю - стіна ще не 3 блоки (або це підскок, а не стрибок піларингу) | " + BuildDebug.mobBrief(this.mob));
+            }
+            return;
+        }
         if (allowFloor) {
             BlockPos below = EnemyBreak_N_BuildUtils.floorCellToFill(level, this.mob); // v19: null - опора вже є
             boolean placedFloor = false;
@@ -1764,6 +1987,25 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
                     "ПІДЛОГА-У-ПОВІТРІ ЗАБОРОНЕНО allowAirborneFloor=false (pillaring=" + pillaring + ", stage=" + this.stage + ") | паркур: активний="
                             + com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpAssistGoal.isActive(this.mob) + " | " + BuildDebug.mobBrief(this.mob));
         }
+    }
+
+    /**
+     * v33: блок під ноги у своїй колонці - лише в НАШОМУ стрибку піларингу і лише коли стіна вже 3 блоки (або її свідомо
+     * припинили, див. {@link #reachWallTops}). Інакше моб приземлиться назад, добудує й стрибне ще раз. Вибитий із колонки чи
+     * провалений нижче шару моб отримує аварійну підлогу, як і раніше.
+     */
+    private boolean mayPlacePillarFloor(ServerLevel level) {
+        if (this.pillarColumn == null || this.layerY == Integer.MIN_VALUE)
+            return true; // вежа в цій колонці ще не почалась
+        BlockPos feet = EnemyBreak_N_BuildUtils.feetCell(this.mob);
+        if (feet.getX() != this.pillarColumn.getX() || feet.getZ() != this.pillarColumn.getZ()
+                || this.mob.getY() < this.layerStandY - 0.1D) {
+            return true;
+        }
+        if (this.takeoffFeet == null || level.getGameTime() - this.jumpIssuedTick > AIR_EXTEND_WINDOW_TICKS) {
+            return false; // підскок не наш (напр. щоб звільнити клітинку з-під хітбокса)
+        }
+        return this.reachWallTops != null || wallComplete(level, this.takeoffFeet);
     }
 
     // ================= спільні дрібні хелпери =================
@@ -1859,7 +2101,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     private String dbgBrief() {
         return "колонка=" + BuildDebug.p(this.pillarColumn) + " layerY=" + (this.layerY == Integer.MIN_VALUE ? "—" : String.valueOf(this.layerY))
                 + " стіна=" + (this.wallDirA == null ? "—" : this.wallDirA + (this.wallDirB != null ? "+" + this.wallDirB : ""))
-                + " jumpCheck=" + this.jumpCheck + " ноги=" + BuildDebug.p(EnemyBreak_N_BuildUtils.feetCell(this.mob))
+                + " jumpCheck=" + this.jumpCheck + " стрибокЗіСтіни=" + (this.reachWallTops != null) + " ноги=" + BuildDebug.p(EnemyBreak_N_BuildUtils.feetCell(this.mob))
                 + " takeoffFeet=" + BuildDebug.p(this.takeoffFeet);
     }
 
@@ -1873,7 +2115,8 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
         m.put("layerY", this.layerY == Integer.MIN_VALUE ? "—" : String.valueOf(this.layerY));
         m.put("wallDir", this.wallDirA == null ? "—" : this.wallDirA + (this.wallDirB != null ? "+" + this.wallDirB : ""));
         m.put("takeoffFeet", BuildDebug.p(this.takeoffFeet));
-        m.put("preExtendBlocked", String.valueOf(this.preExtendBlocked));
+        m.put("стрибокЗіСтіни", this.reachWallTops == null ? "ні" : this.reachWallTops.toString());
+        m.put("невдалихСтрибків", String.valueOf(this.failedJumps));
         m.put("jumpCheck", String.valueOf(this.jumpCheck));
         m.put("landing", BuildDebug.p(this.dbgLanding));
         m.put("bridgeTopY", this.bridgeTopY == Integer.MIN_VALUE ? "—" : String.valueOf(this.bridgeTopY));
@@ -1886,7 +2129,7 @@ public class TowerClimbGoal extends Goal implements BuildGoalDebug {
     public String debugVolatile() {
         long now = this.mob.level().getGameTime();
         return "stage=" + this.stage + " to7x7Застряг=" + this.to7x7StuckTicks + "т"
-                + " наступнеЛамання_через=" + Math.max(0L, this.nextBreakTick - now) + "т"
+                + " стрибок_крізь_стелю_через=" + Math.max(0L, this.nextCrossJumpTick - now) + "т"
                 + " стрибок_тому=" + (this.jumpIssuedTick < 0 ? "ніколи" : (now - this.jumpIssuedTick) + "т")
                 + " без_прогресу_стіни=" + (now - this.lastWallProgressTick) + "т/" + wallGiveUpTicks()
                 + " jumpCheck_очікування=" + this.jumpCheckWaitTicks + "/" + JUMP_CHECK_MAX_WAIT_TICKS + " seq=" + this.jumpCheckSeq

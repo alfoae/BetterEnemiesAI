@@ -9,6 +9,7 @@ import com.example.examplemod.Enemy.EnemyMovement.SafeFall.MobClutchRecovery;
  *   <li>центральний гейт ({@link EnemyBreak_N_BuildUtils#placementVeto}) може відмовити залежно від контексту
  *       (наприклад, під час паркур-стрибка нічого, крім клатча, ставити не можна).</li>
  * </ul>
+ * </ul>
  * Раніше {@code placeBlock(level, pos, mob)} не знав, хто й навіщо його кличе, тому ніщо не заважало будівельнику
  * підкласти блок під моба посеред стрибка паркуру.
  */

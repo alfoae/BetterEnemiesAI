@@ -74,10 +74,9 @@ public class Config {
     public static final ModConfigSpec.BooleanValue CORRIDOR_GLANCE;
     public static final ModConfigSpec.BooleanValue RNJ_HANDOFF_HOLD;
     public static final ModConfigSpec.BooleanValue TOWER_JUMP_FIRST;
-    // v31: вежа - горизонтальна дальність проби стрибка, виправдання паркуром лише за прогресом, кутовий стовпчик стіни.
+    // v31: вежа - горизонтальна дальність проби стрибка, виправдання паркуром лише за прогресом.
     public static final ModConfigSpec.BooleanValue TOWER_JUMP_REACH_CHECK;
     public static final ModConfigSpec.BooleanValue PARKOUR_JUSTIFY_NEEDS_PROGRESS;
-    public static final ModConfigSpec.BooleanValue TOWER_WALL_CORNER;
     // v27: ЗОНА приземлення спуску збігом (розбіг і політ уперед на ту саму підлогу) і біг без паузи після приземлення.
     public static final ModConfigSpec.BooleanValue LANDING_ZONE;
     public static final ModConfigSpec.DoubleValue LANDING_ZONE_MAX_REACH;
@@ -198,13 +197,14 @@ public class Config {
                         "одразу перевіряє СВІЖИМ шляхом, чи вже можна допригнути до гравця через Run_N_Jump; щойно маршрут зі",
                         "стрибком є - вежа зупиняється й моб стрибає. Міст до гравця зверху й поштовх 'падіння на гравця' лишаються",
                         "ФОЛБЕКОМ - на випадок, коли стрибком дістатись не виходить. false - стара поведінка (шлях перевіряється",
-                        "лише за звичайним розкладом, до 40 тіків із тротлінгом).")
+                        "лише за звичайним розкладом, до 40 тіків із тротлінгом).",
+                        "Коли з верхівки вже готової стіни долетить стрибок, стіну далі не будуємо: моб піларється ще й сходить на неї.")
                 .define("towerJumpFirst", true);
 
         TOWER_JUMP_REACH_CHECK = builder
                 .comment("Вежа: перед пробою 'чи вже можна допригнути' (towerJumpFirst) перевіряється й ГОРИЗОНТАЛЬНА дальність, а не лише висота.",
                         "Якщо гравець так далеко, що з вежі фізично не долетіти (навіть із запасом на розбіг у 1 клітинку), шар одразу без проби:",
-                        "стіна наперед добудовується як звичайно, власні блоки стіни НЕ ламаються. false - лише висота (як було до v31).")
+                        "стіна будується як звичайно. false - лише висота (як було до v31).")
                 .define("towerJumpReachCheck", true);
 
         PARKOUR_JUSTIFY_NEEDS_PROGRESS = builder
@@ -212,12 +212,6 @@ public class Config {
                         "не нижчий за ціль на 2+ блоки. Інакше це не маршрут до цілі, а спуск на землю: вежа раніше кидала роботу, моб зсковзував з неї й падав",
                         "на 10-15 блоків (логи: STOP TowerClimbGoal з isPathBlocked=false при canReach=false). false - як було до v31.")
                 .define("parkourJustifyNeedsProgress", true);
-
-        TOWER_WALL_CORNER = builder
-                .comment("Вежа: будувати КУТОВИЙ стовпчик діагональної стіни. Стіна ставила його ОСТАННІМ, коли два бічні стовпчики вже закривали йому грані",
-                        "з боку очей, тож він майже ніколи не ставився (НЕМАЄ-ПРЯМОЇ-ВИДИМОСТІ, ~1.6 с очікування на кожен шар, потім 'СТІНА-ЗДАЮСЬ').",
-                        "false (за замовчуванням) - стіна з одного-двох бічних стовпчиків без кута; між ними лишається діагональна щілина.")
-                .define("towerWallCorner", false);
 
         builder.pop();
 
@@ -261,7 +255,7 @@ public class Config {
                 .comment("Вежа (піларинг): мінімум тіків між двома блоками стіни/хреста одного моба. Блоки ставляться ПО ОДНОМУ",
                         "(не кілька за тік): стіна з боку гравця -> стрибок -> у польоті добудова стіни вгору й блок під ногами.",
                         "2 тіки - швидкий гравець, що спамить ПКМ; більше значення - повільніша стіна. Блок під ногами у польоті",
-                        "(PILLAR_FLOOR) цим не стримується - йому досить 1 тіку розриву, щоб моб не пропустив вікно стрибка.")
+                        "(PILLAR_FLOOR) чекає не довше 2 тіків (щоб не пропустити вікно стрибка) і лише коли стіна вже 3 блоки.")
                 .defineInRange("towerPlaceDelayTicks", 2, 1, 20);
 
         BRIDGE_PLACE_DELAY_MIN_TICKS = builder

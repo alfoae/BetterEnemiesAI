@@ -31,7 +31,7 @@ import java.util.Map;
  * {@link EnemyBreak_N_BuildUtils#findNearestOpenArea}), і на кожному кроці ламається лише один
  * блок у напрямку руху по прямій — це НЕ повноцінний A*, а проста евристика.
  * <p>
- * Швидкість копання — {@link MiningTierData#getTicksPerBlock()}, глобальний тір на весь сервер.
+ * Швидкість копання — {@link EnemyBreak_N_BuildUtils#miningTicks} (тір {@link MiningTierData}, твердіші за булижник - довше).
  * Викопані блоки складаються в {@code IMobBlockStorage} моба (дроп при смерті — обробляється в
  * {@link EnemyBreak_N_BuildEvents}). Блоки з block entity (скрині, спавнери тощо) не ламаються —
  * див. {@link EnemyBreak_N_BuildUtils#isBreakable}.
@@ -228,14 +228,14 @@ public class DigThroughWallsGoal extends Goal implements BuildGoalDebug {
 
         if (this.currentlyBreaking != null) {
             this.breakProgressTicks++;
-            int ticksNeeded = MiningTierData.get(level.getServer()).getTicksPerBlock();
+            int ticksNeeded = EnemyBreak_N_BuildUtils.miningTicks(level, this.currentlyBreaking);
             if (this.breakProgressTicks >= ticksNeeded) {
                 if (BuildDebug.on()) {
                     final BlockPos dbgBlock = this.currentlyBreaking;
                     final int dbgNeeded = ticksNeeded;
                     BuildDebug.event(DebugLog.Cat.DIG, this.mob, "ЛАМАННЯ-БЛОКА", () -> "блок=" + BuildDebug.cell(level, dbgBlock) + " | прогрес=" + this.breakProgressTicks
                             + "/" + dbgNeeded + " тіків (тір=" + MiningTierData.get(level.getServer()).getTier()
-                            + ": швидкість не залежить від твердості блока) | digTarget=" + BuildDebug.p(this.digTarget) + " | " + BuildDebug.mobBrief(this.mob));
+                            + ", твердіші за булижник довше) | digTarget=" + BuildDebug.p(this.digTarget) + " | " + BuildDebug.mobBrief(this.mob));
                 }
                 EnemyBreak_N_BuildUtils.debugMsg(this.mob, "[DEBUG DigThroughWallsGoal] ламаю блок "
                         + this.currentlyBreaking); // ТИМЧАСОВИЙ DEBUG

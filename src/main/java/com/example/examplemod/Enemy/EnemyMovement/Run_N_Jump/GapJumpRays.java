@@ -72,7 +72,7 @@ public final class GapJumpRays {
     }
 
     /** Складність стрибка: відстань польоту від передньої межі блока-краю до центру приземлення. */
-    static double flightDistance(int dx, int dz) {
+    public static double flightDistance(int dx, int dz) {
         int m = Math.max(Math.abs(dx), Math.abs(dz));
         if (m == 0) {
             return 0.0;
@@ -81,7 +81,7 @@ public final class GapJumpRays {
         return d * (1.0 - 0.5 / m);
     }
 
-    static double maxFlight(int maxGap) {
+    public static double maxFlight(int maxGap) {
         return maxGap + 0.5 + FLIGHT_TOLERANCE;
     }
 
