@@ -87,7 +87,10 @@ public final class EnemyBreak_N_BuildUtils {
     private static final int PARKOUR_RECHECK_WINDOW_TICKS = 60;
     private static final Map<Mob, Integer> PARKOUR_RECHECKED = new WeakHashMap<>();
     private static final Map<Mob, NavCache> NAV_CACHE = new WeakHashMap<>();
-    /** Твердість булижника: саме під такі блоки підібрані тіки {@link MiningTierData}. */
+
+    /**
+     * Твердість булижника: саме під такі блоки підібрані тіки {@link MiningTierData}.
+     */
     private static final float COBBLESTONE_HARDNESS = 2.0F;
 
     /**
@@ -134,11 +137,9 @@ public final class EnemyBreak_N_BuildUtils {
      * Після стількох тіків без виклику {@link #mineBlock} копання починається з нуля (як у гравця, що відпустив кнопку).
      */
     private static final int MINING_IDLE_RESET_TICKS = 5;
-    /** v33: найбільший поворот голови за тік: на сусідню грань (90°) - того ж тіку, розворот назад - за два тіки. */
-    private static final float MAX_HEAD_TURN_PER_TICK = 100.0F;
 
     /**
-     * ТИМЧАСОВИЙ DEBUG-ЛОГ: тонка обгортка над {@link PursuitEnemyBehavior# debugMsg} — сама лише
+     * ТИМЧАСОВИЙ DEBUG-ЛОГ: тонка обгортка над {@link PursuitEnemyBehavior#debugMsg} — сама лише
      * резолвить гравця з моба (через {@link PursuitEnemyBehavior#getTrackedPlayer}), щоб виклики
      * нижче не тягали Player окремим параметром. Видалити разом з усіма викликами нижче після
      * завершення тестування копання/будівництва.
@@ -153,6 +154,30 @@ public final class EnemyBreak_N_BuildUtils {
         if (player != null) {
 
         }
+    }
+    /** v33: найбільший поворот голови за тік: на сусідню грань (90°) - того ж тіку, розворот назад - за два тіки. */
+    private static final float MAX_HEAD_TURN_PER_TICK = 100.0F;
+
+    public static boolean canOperate(Mob mob) {
+        boolean result = canOperateRaw(mob);
+        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
+        return result;
+    }
+
+    private static boolean canOperateRaw(Mob mob) {
+        if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
+        if (!(mob.level() instanceof ServerLevel level)) return false;
+        if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
+        if (!PursuitEnemyBehavior.isMemoryChasing(mob)) return false;
+        return !PursuitEnemyBehavior.isSearchModeActive(mob);
+    }
+
+    /**
+     * v35: чи заблокований шлях за останнім справжнім обчисленням, без grace-періоду. Кличте після {@link #isPathBlocked}.
+     */
+    public static boolean isRawBlocked(Mob mob) {
+        TerraformRules.BlockedTracker tracker = PATH_BLOCKED_TRACKER.get(mob);
+        return tracker != null && tracker.lastRawBlocked();
     }
 
     /**
@@ -180,6 +205,16 @@ public final class EnemyBreak_N_BuildUtils {
      *       підстрибує, додавав до різниці до 1.25 бл.</li>
      * </ol>
      */
+
+    /**
+     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
+     */
+    public static int miningTicks(ServerLevel level, BlockPos pos) {
+        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
+        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
+        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
+    }
+
     public static boolean isPathBlocked(Mob mob, Vec3 chasePos) {
         TerraformRules.BlockedTracker tracker =
                 PATH_BLOCKED_TRACKER.computeIfAbsent(mob, m -> new TerraformRules.BlockedTracker());
@@ -263,29 +298,6 @@ public final class EnemyBreak_N_BuildUtils {
                     rawHeightBlocked, rawNavBlocked, rawBlockedNow, pastGrace, tracker, cache);
         }
         return pastGrace;
-    }
-
-    public static boolean canOperate(Mob mob) {
-        boolean result = canOperateRaw(mob);
-        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
-        return result;
-    }
-
-    private static boolean canOperateRaw(Mob mob) {
-        if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
-        if (!(mob.level() instanceof ServerLevel level)) return false;
-        if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
-        if (!PursuitEnemyBehavior.isMemoryChasing(mob)) return false;
-        return !PursuitEnemyBehavior.isSearchModeActive(mob);
-    }
-
-    /**
-     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
-     */
-    public static int miningTicks(ServerLevel level, BlockPos pos) {
-        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
-        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
-        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
     }
 
     /**
@@ -788,7 +800,9 @@ public final class EnemyBreak_N_BuildUtils {
         return true;
     }
 
-    /** v33: кидає почате копання (ціль зупинилась) і прибирає тріщини з блока. */
+    /**
+     * v33: кидає почате копання (ціль зупинилась) і прибирає тріщини з блока.
+     */
     public static void cancelMining(ServerLevel level, Mob mob) {
         Mining mining = MINING.remove(mob);
         if (mining != null) {
@@ -826,6 +840,35 @@ public final class EnemyBreak_N_BuildUtils {
         cancelMining(level, mob);
         breakBlock(level, pos, mob);
         return true;
+    }
+
+    /**
+     * v33: гравець ставить і копає лише те, на що дивиться. Повертає голову моба на {@code target} і каже, чи він уже туди
+     * дивиться. {@code instant} - аварійні постановки (клатч, виступ спуску, підлога під ногами при падінні): ривок мишею.
+     */
+    private static boolean turnHeadTo(Mob mob, Vec3 target, boolean instant) {
+        Vec3 to = target.subtract(mob.getEyePosition());
+        double horizontal = Math.sqrt(to.x * to.x + to.z * to.z);
+        float yaw = horizontal < 1.0E-4D ? mob.getYHeadRot() : (float) (Mth.atan2(to.z, to.x) * (180.0D / Math.PI)) - 90.0F;
+        float pitch = (float) -(Mth.atan2(to.y, horizontal) * (180.0D / Math.PI));
+        double angle = Math.toDegrees(Math.acos(Mth.clamp(mob.getViewVector(1.0F).dot(to.normalize()), -1.0D, 1.0D)));
+        mob.getLookControl().setLookAt(target.x, target.y, target.z, MAX_HEAD_TURN_PER_TICK, 90.0F);
+        if (!instant && angle > MAX_HEAD_TURN_PER_TICK) {
+            return false; // LookControl довертає голову наприкінці тіку
+        }
+        mob.setYHeadRot(yaw);
+        mob.setXRot(pitch);
+        return true;
+    }
+
+    private static final class Mining {
+        private final BlockPos pos;
+        private int ticks;
+        private int lastTick;
+
+        private Mining(BlockPos pos) {
+            this.pos = pos;
+        }
     }
 
     /**
@@ -928,39 +971,10 @@ public final class EnemyBreak_N_BuildUtils {
         return path;
     }
 
-    /**
-     * v33: гравець ставить і копає лише те, на що дивиться. Повертає голову моба на {@code target} і каже, чи він уже туди
-     * дивиться. {@code instant} - аварійні постановки (клатч, виступ спуску, підлога під ногами при падінні): ривок мишею.
-     */
-    private static boolean turnHeadTo(Mob mob, Vec3 target, boolean instant) {
-        Vec3 to = target.subtract(mob.getEyePosition());
-        double horizontal = Math.sqrt(to.x * to.x + to.z * to.z);
-        float yaw = horizontal < 1.0E-4D ? mob.getYHeadRot() : (float) (Mth.atan2(to.z, to.x) * (180.0D / Math.PI)) - 90.0F;
-        float pitch = (float) -(Mth.atan2(to.y, horizontal) * (180.0D / Math.PI));
-        double angle = Math.toDegrees(Math.acos(Mth.clamp(mob.getViewVector(1.0F).dot(to.normalize()), -1.0D, 1.0D)));
-        mob.getLookControl().setLookAt(target.x, target.y, target.z, MAX_HEAD_TURN_PER_TICK, 90.0F);
-        if (!instant && angle > MAX_HEAD_TURN_PER_TICK) {
-            return false; // LookControl довертає голову наприкінці тіку
-        }
-        mob.setYHeadRot(yaw);
-        mob.setXRot(pitch);
-        return true;
-    }
-
     private static boolean isPassableColumn(Level level, BlockPos pos) {
         return !level.getBlockState(pos).isSolid()
                 && !level.getBlockState(pos.above()).isSolid()
                 && level.getBlockState(pos.below()).isSolid();
-    }
-
-    private static final class Mining {
-        private final BlockPos pos;
-        private int ticks;
-        private int lastTick;
-
-        private Mining(BlockPos pos) {
-            this.pos = pos;
-        }
     }
 
     /**

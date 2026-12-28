@@ -3,6 +3,7 @@ package com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build;
 import com.example.examplemod.Config;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpRays;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 
 import java.util.*;
@@ -25,6 +26,9 @@ final class PlatformScanner {
 
     private PlatformScanner() {
     }
+
+    private static final int WALK_RADIUS = 48;
+    private static final int WALK_MAX_COLUMNS = 400; // на відкритій рівнині це коло ~11 бл - менше за звичайний скан
 
     static Result scan(ServerLevel level, BlockPos playerStandingPos, int scanRadius, int maxGapBlocks) {
         Map<Long, Integer> columns = new HashMap<>();
@@ -67,7 +71,37 @@ final class PlatformScanner {
         }
 
         BlockPos full7x7 = find7x7Center(columns, playerStandingPos);
-        return new Result(columns, full7x7);
+        // v35: вся пішохідна площа гравця (довга дорога - теж): туди він дійде, тож вона в зоні й туди ж цілить моб
+        Map<Long, Integer> walk = walkArea(level, playerStandingPos);
+        walk.forEach(columns::putIfAbsent);
+        return new Result(columns, full7x7, walk);
+    }
+
+    /**
+     * v35: куди від гравця можна дійти ПІШКИ: крок по сторонах із перепадом до 1 блока, не через паркани й мури (їх верх вище
+     * за клітинку). Ширина обходу обмежена {@link #WALK_MAX_COLUMNS}.
+     */
+    private static Map<Long, Integer> walkArea(ServerLevel level, BlockPos start) {
+        Map<Long, Integer> walk = new HashMap<>();
+        Deque<BlockPos> frontier = new ArrayDeque<>();
+        walk.put(key(start.getX(), start.getZ()), start.getY());
+        frontier.add(start);
+        while (!frontier.isEmpty() && walk.size() < WALK_MAX_COLUMNS) {
+            BlockPos current = frontier.poll();
+            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                int x = current.getX() + dir.getStepX();
+                int z = current.getZ() + dir.getStepZ();
+                if (walk.containsKey(key(x, z)) || outsideRadius(start, x, z, WALK_RADIUS)) continue;
+                Integer y = findStandableY(level, x, z, current.getY());
+                if (y == null || Math.abs(y - current.getY()) > 1) continue;
+                BlockPos support = new BlockPos(x, y - 1, z);
+                if (level.getBlockState(support).getCollisionShape(level, support).max(Direction.Axis.Y) > 1.0D)
+                    continue;
+                walk.put(key(x, z), y);
+                frontier.add(new BlockPos(x, y, z));
+            }
+        }
+        return walk;
     }
 
     /**
@@ -170,6 +204,6 @@ final class PlatformScanner {
         return (int) key;
     }
 
-    record Result(Map<Long, Integer> columns, BlockPos full7x7Center) {
+    record Result(Map<Long, Integer> columns, BlockPos full7x7Center, Map<Long, Integer> walk) {
     }
 }

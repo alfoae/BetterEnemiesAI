@@ -6,6 +6,7 @@ import com.example.examplemod.Enemy.EnemyBehavior.EnemyShootAhead.PlayerVelocity
 import com.example.examplemod.debug.BuildDebug;
 import com.example.examplemod.debug.DebugLog;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Mob;
@@ -128,7 +129,52 @@ public final class TowerZoneData {
     // v34: прогноз приземлення гравця, що в повітрі (LandingPredictor) - окремий ТИМЧАСОВИЙ шар. Сама зона лише росте, тому
     // прогнози в неї не пишемо: шар замінюється новим прогнозом і зникає, щойно гравець приземлився й зону проскановано.
     private final Map<UUID, Predicted> predicted = new HashMap<>();
+    // v35: пішохідна площа гравця з ОСТАННЬОГО скану на землі (не росте: це "де він зараз"), туди стрибає/мостить моб
+    private final Map<Long, Integer> walkPlatform = new HashMap<>();
     private long lastPredictScanGameTime = Long.MIN_VALUE;
+
+    private TowerZoneData() {
+    }
+
+    private static void mergeInto(UUID primaryId, Player other, ServerLevel level, long now) {
+        UUID otherId = other.getUUID();
+        if (primaryId.equals(otherId)) return;
+
+        TowerZoneData a = BY_PLAYER.get(primaryId);
+        TowerZoneData b = BY_PLAYER.get(otherId);
+        if (a != null && a == b) return; // вже об'єднані - нема що робити
+
+        TowerZoneData merged = (a != null) ? a : new TowerZoneData();
+        boolean otherWasNew = (b == null);
+        if (b != null && b != merged) {
+            merged.platformColumns.putAll(b.platformColumns);
+            for (Map.Entry<Long, Integer> e : b.bufferedFootprintXZ.entrySet()) {
+                merged.bufferedFootprintXZ.merge(e.getKey(), e.getValue(), Math::max);
+            }
+            merged.buildExclusionXZ.addAll(b.buildExclusionXZ);
+            merged.predicted.putAll(b.predicted);
+            merged.walkPlatform.putAll(b.walkPlatform);
+            merged.activeMobIds.addAll(b.activeMobIds);
+            merged.linkedPlayerIds.addAll(b.linkedPlayerIds);
+            merged.lastTouchedGameTime = Math.max(merged.lastTouchedGameTime, b.lastTouchedGameTime);
+        }
+        merged.linkedPlayerIds.add(primaryId);
+        merged.linkedPlayerIds.add(otherId);
+        merged.touch(now);
+
+        BY_PLAYER.put(primaryId, merged);
+        BY_PLAYER.put(otherId, merged);
+        if (BuildDebug.on()) {
+            BuildDebug.log(DebugLog.Cat.ZONE, "ЗОНИ ОБ'ЄДНАНО", () -> "основний_гравець=" + primaryId + " доданий_гравець=" + otherId
+                    + " доданий_був_без_зони=" + otherWasNew + " | результат: " + merged.debugSummary());
+        }
+
+        // Гравця, якого щойно долучили, одразу скануємо - інакше "обєднана зона" аж до наступного
+        // разу, коли хтось буде лізти саме до нього, включала б лише його порожню стартову клітинку.
+        if (otherWasNew) {
+            merged.rescan(level, other, now);
+        }
+    }
 
     /**
      * Викликати з будь-якого місця, де моб УЖЕ лізе вгору до гравця (Фаза 1: зараз тільки
@@ -158,48 +204,6 @@ public final class TowerZoneData {
         }
         zone.updatePrediction(level, player, now); // v34: у повітрі - не чекаємо приземлення
         return zone;
-    }
-
-    private TowerZoneData() {
-    }
-
-    private static void mergeInto(UUID primaryId, Player other, ServerLevel level, long now) {
-        UUID otherId = other.getUUID();
-        if (primaryId.equals(otherId)) return;
-
-        TowerZoneData a = BY_PLAYER.get(primaryId);
-        TowerZoneData b = BY_PLAYER.get(otherId);
-        if (a != null && a == b) return; // вже об'єднані - нема що робити
-
-        TowerZoneData merged = (a != null) ? a : new TowerZoneData();
-        boolean otherWasNew = (b == null);
-        if (b != null && b != merged) {
-            merged.platformColumns.putAll(b.platformColumns);
-            for (Map.Entry<Long, Integer> e : b.bufferedFootprintXZ.entrySet()) {
-                merged.bufferedFootprintXZ.merge(e.getKey(), e.getValue(), Math::max);
-            }
-            merged.buildExclusionXZ.addAll(b.buildExclusionXZ);
-            merged.predicted.putAll(b.predicted);
-            merged.activeMobIds.addAll(b.activeMobIds);
-            merged.linkedPlayerIds.addAll(b.linkedPlayerIds);
-            merged.lastTouchedGameTime = Math.max(merged.lastTouchedGameTime, b.lastTouchedGameTime);
-        }
-        merged.linkedPlayerIds.add(primaryId);
-        merged.linkedPlayerIds.add(otherId);
-        merged.touch(now);
-
-        BY_PLAYER.put(primaryId, merged);
-        BY_PLAYER.put(otherId, merged);
-        if (BuildDebug.on()) {
-            BuildDebug.log(DebugLog.Cat.ZONE, "ЗОНИ ОБ'ЄДНАНО", () -> "основний_гравець=" + primaryId + " доданий_гравець=" + otherId
-                    + " доданий_був_без_зони=" + otherWasNew + " | результат: " + merged.debugSummary());
-        }
-
-        // Гравця, якого щойно долучили, одразу скануємо - інакше "обєднана зона" аж до наступного
-        // разу, коли хтось буде лізти саме до нього, включала б лише його порожню стартову клітинку.
-        if (otherWasNew) {
-            merged.rescan(level, other, now);
-        }
     }
 
     /**
@@ -406,6 +410,94 @@ public final class TowerZoneData {
     }
 
     /**
+     * v35: чи стоїть ({@code y} - клітинка ніг, з похибкою на блок) на пішохідній площі гравця.
+     */
+    public boolean isOnWalkPlatform(int x, int y, int z) {
+        Integer tileY = this.walkPlatform.get(PlatformScanner.key(x, z));
+        return tileY != null && Math.abs(tileY - y) <= 1;
+    }
+
+    /**
+     * "не контактує з прірвою" — усі 4 сусіди теж є у відомій площі (тобто не самий край, де
+     * знизу може виявитись відкритий космос). Клітинки, яких немає в {@link #platformColumns}
+     * взагалі, автоматично "небезпечні" (рахуємо невідоме як ризиковане, а не як безпечне).
+     */
+
+    /**
+     * v35: клітинки пішохідної площі не далі {@code radius} по кожній осі від {@code center}.
+     */
+    public List<BlockPos> walkTilesWithin(BlockPos center, int radius) {
+        List<BlockPos> tiles = new ArrayList<>();
+        for (Map.Entry<Long, Integer> entry : this.walkPlatform.entrySet()) {
+            int x = PlatformScanner.unpackX(entry.getKey());
+            int z = PlatformScanner.unpackZ(entry.getKey());
+            if (Math.abs(x - center.getX()) <= radius && Math.abs(z - center.getZ()) <= radius) {
+                tiles.add(new BlockPos(x, entry.getValue(), z));
+            }
+        }
+        return tiles;
+    }
+
+    /**
+     * v35: колонки впритул ЗОВНІ кільця заборони - найближчі до площі місця для вежі з будь-якого боку.
+     */
+    public Set<Long> footprintEdge() {
+        Set<Long> inside = new HashSet<>(this.buildExclusionXZ);
+        for (Predicted prediction : this.predicted.values()) inside.addAll(prediction.exclusion());
+        Set<Long> edge = new HashSet<>();
+        for (long key : inside) {
+            int x = PlatformScanner.unpackX(key);
+            int z = PlatformScanner.unpackZ(key);
+            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                long next = PlatformScanner.key(x + dir.getStepX(), z + dir.getStepZ());
+                if (!inside.contains(next)) edge.add(next);
+            }
+        }
+        return edge;
+    }
+
+    private BlockPos findLandingTile(BlockPos preferNearestTo, boolean requireSafe) {
+        BlockPos best = null;
+        long bestDistSq = Long.MAX_VALUE;
+        // v35: сідаємо лише туди, звідки до гравця можна дійти пішки
+        Map<Long, Integer> tiles = this.walkPlatform.isEmpty() ? this.platformColumns : this.walkPlatform;
+        for (Map.Entry<Long, Integer> entry : tiles.entrySet()) {
+            int x = PlatformScanner.unpackX(entry.getKey());
+            int z = PlatformScanner.unpackZ(entry.getKey());
+            if (requireSafe && !allNeighborsKnown(x, z)) continue;
+
+            long dx = x - preferNearestTo.getX();
+            long dz = z - preferNearestTo.getZ();
+            long distSq = dx * dx + dz * dz;
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq;
+                best = new BlockPos(x, entry.getValue(), z);
+            }
+        }
+        return best;
+    }
+
+    public boolean isSafeLandingTile(int x, int z) {
+        return this.platformColumns.containsKey(PlatformScanner.key(x, z)) && allNeighborsKnown(x, z);
+    }
+
+    /**
+     * Пріоритет 1: найближча (до preferNearestTo) БЕЗПЕЧНА клітинка відомої площі. null, якщо
+     * такої взагалі немає (наприклад площа — суцільно тонкий міст 1 блок завширшки).
+     */
+    public BlockPos findSafeLandingTile(BlockPos preferNearestTo) {
+        return findLandingTile(preferNearestTo, true);
+    }
+
+    /**
+     * Пріоритет 2: найближча клітинка площі БЕЗ вимоги безпечності — останній варіант, коли
+     * безпечної взагалі немає: краще ризикована ціль, ніж жодної.
+     */
+    public BlockPos findAnyLandingTile(BlockPos preferNearestTo) {
+        return findLandingTile(preferNearestTo, false);
+    }
+
+    /**
      * Дах ЗОНИ, локальний для конкретної (x,z)-колонки — на відміну від старого глобального
      * roofY, кожна ділянка "ковбаси" тепер несе власну висоту (див. клас-джавадок). Якщо сама
      * колонка не в буфері (звичний випадок для мобової pillarColumn — вона за побудовою ЗА межею
@@ -431,50 +523,6 @@ public final class TowerZoneData {
         }
         Long nearest = nearestZoneCellKey(x, z);
         return nearest != null ? this.bufferedFootprintXZ.get(nearest) : Integer.MIN_VALUE;
-    }
-
-    /**
-     * "не контактує з прірвою" — усі 4 сусіди теж є у відомій площі (тобто не самий край, де
-     * знизу може виявитись відкритий космос). Клітинки, яких немає в {@link #platformColumns}
-     * взагалі, автоматично "небезпечні" (рахуємо невідоме як ризиковане, а не як безпечне).
-     */
-    public boolean isSafeLandingTile(int x, int z) {
-        return this.platformColumns.containsKey(PlatformScanner.key(x, z)) && allNeighborsKnown(x, z);
-    }
-
-    /**
-     * Пріоритет 1: найближча (до preferNearestTo) БЕЗПЕЧНА клітинка відомої площі. null, якщо
-     * такої взагалі немає (наприклад площа — суцільно тонкий міст 1 блок завширшки).
-     */
-    public BlockPos findSafeLandingTile(BlockPos preferNearestTo) {
-        return findLandingTile(preferNearestTo, true);
-    }
-
-    /**
-     * Пріоритет 2: найближча клітинка площі БЕЗ вимоги безпечності — останній варіант, коли
-     * безпечної взагалі немає: краще ризикована ціль, ніж жодної.
-     */
-    public BlockPos findAnyLandingTile(BlockPos preferNearestTo) {
-        return findLandingTile(preferNearestTo, false);
-    }
-
-    private BlockPos findLandingTile(BlockPos preferNearestTo, boolean requireSafe) {
-        BlockPos best = null;
-        long bestDistSq = Long.MAX_VALUE;
-        for (Map.Entry<Long, Integer> entry : this.platformColumns.entrySet()) {
-            int x = PlatformScanner.unpackX(entry.getKey());
-            int z = PlatformScanner.unpackZ(entry.getKey());
-            if (requireSafe && !allNeighborsKnown(x, z)) continue;
-
-            long dx = x - preferNearestTo.getX();
-            long dz = z - preferNearestTo.getZ();
-            long distSq = dx * dx + dz * dz;
-            if (distSq < bestDistSq) {
-                bestDistSq = distSq;
-                best = new BlockPos(x, entry.getValue(), z);
-            }
-        }
-        return best;
     }
 
     /**
@@ -596,6 +644,33 @@ public final class TowerZoneData {
         return this.full7x7Center;
     }
 
+    // ТИМЧАСОВИЙ DEBUG: текстовий звіт УСІМ гравцям, чиї зони зараз об'єднані сюди (щоб було видно
+    // й саме об'єднання), + часточки по периметру буферної зони. Прибрати разом з рештою
+    // debugMsg-викликів після тестування Фази 1.
+    private void debugReport(ServerLevel level, Player player, PlatformScanner.Result result,
+                             double attackRange, double blockRange, double rawReach, double cappedReach) {
+        BlockPos here = player.getOnPos().above();
+        int localRoofHere = getLocalRoofY(here.getX(), here.getZ());
+        String msg = String.format(
+                "[DEBUG TowerZone] скан=%d_клітинок 7x7=%s атака/блоки=%.1f/%.1f reach(комб.сирий/кеп)=%.1f/%.1f "
+                        + "площа(накоп)=%d буфер_партиклів(накоп)=%d буфер_будівництва(накоп)=%d roofY(тут)=%d "
+                        + "активних_мобів=%d гравців_в_зоні=%d",
+                result.columns().size(),
+                result.full7x7Center() != null ? result.full7x7Center().toShortString() : "нема",
+                attackRange, blockRange, rawReach, cappedReach,
+                this.platformColumns.size(), this.bufferedFootprintXZ.size(), this.buildExclusionXZ.size(),
+                localRoofHere, this.activeMobIds.size(), this.linkedPlayerIds.size());
+
+        for (UUID id : this.linkedPlayerIds) {
+            Player p = level.getServer().getPlayerList().getPlayer(id);
+            if (p != null) {
+
+            }
+        }
+
+        spawnBoundaryParticles(level);
+    }
+
     private void rescan(ServerLevel level, Player player, long now) {
         // ФІКС (живий тест: "стрибаю - зона росте на 2 блоки, не на 1"): getOnPos() під час
         // польоту (не на землі) - це НЕ реальна опорна поверхня, а груба floor(поточний_Y - 0.2)
@@ -615,6 +690,7 @@ public final class TowerZoneData {
 
         this.lastScanGameTime = now;
         this.predicted.remove(player.getUUID()); // v34: гравець на землі - прогноз замінює справжній скан
+        this.walkPlatform.clear();
         final long scanStartNanos = System.nanoTime(); // v30 DEBUG: скільки мкс іде на скан (для діагностики лагів)
 
         BlockPos standingPos = player.getOnPos().above();
@@ -622,6 +698,7 @@ public final class TowerZoneData {
                 level, standingPos,
                 Config.TOWER_ZONE_SCAN_RADIUS.get(),
                 Config.TOWER_ZONE_GAP_MERGE_BLOCKS.get());
+        this.walkPlatform.putAll(result.walk());
 
         double attackRange = PlayerReachUtils.getRawEntityInteractionRange(player);
         double blockRange = PlayerReachUtils.getRawBlockInteractionRange(player);
@@ -661,31 +738,7 @@ public final class TowerZoneData {
         }
     }
 
-    // ТИМЧАСОВИЙ DEBUG: текстовий звіт УСІМ гравцям, чиї зони зараз об'єднані сюди (щоб було видно
-    // й саме об'єднання), + часточки по периметру буферної зони. Прибрати разом з рештою
-    // debugMsg-викликів після тестування Фази 1.
-    private void debugReport(ServerLevel level, Player player, PlatformScanner.Result result,
-                             double attackRange, double blockRange, double rawReach, double cappedReach) {
-        BlockPos here = player.getOnPos().above();
-        int localRoofHere = getLocalRoofY(here.getX(), here.getZ());
-        String msg = String.format(
-                "[DEBUG TowerZone] скан=%d_клітинок 7x7=%s атака/блоки=%.1f/%.1f reach(комб.сирий/кеп)=%.1f/%.1f "
-                        + "площа(накоп)=%d буфер_партиклів(накоп)=%d буфер_будівництва(накоп)=%d roofY(тут)=%d "
-                        + "активних_мобів=%d гравців_в_зоні=%d",
-                result.columns().size(),
-                result.full7x7Center() != null ? result.full7x7Center().toShortString() : "нема",
-                attackRange, blockRange, rawReach, cappedReach,
-                this.platformColumns.size(), this.bufferedFootprintXZ.size(), this.buildExclusionXZ.size(),
-                localRoofHere, this.activeMobIds.size(), this.linkedPlayerIds.size());
-
-        for (UUID id : this.linkedPlayerIds) {
-            Player p = level.getServer().getPlayerList().getPlayer(id);
-            if (p != null) {
-
-            }
-        }
-
-        spawnBoundaryParticles(level);
+    private record Predicted(BlockPos standing, Map<Long, Integer> roof, Set<Long> exclusion) {
     }
 
     /**
@@ -729,9 +782,6 @@ public final class TowerZoneData {
     private boolean isOnKnownPlatform(BlockPos standing) {
         Integer y = this.platformColumns.get(PlatformScanner.key(standing.getX(), standing.getZ()));
         return y != null && Math.abs(y - standing.getY()) <= 1;
-    }
-
-    private record Predicted(BlockPos standing, Map<Long, Integer> roof, Set<Long> exclusion) {
     }
 
     // =====================================================================================================

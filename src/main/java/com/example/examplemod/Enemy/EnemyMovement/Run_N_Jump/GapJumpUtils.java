@@ -178,6 +178,9 @@ public final class GapJumpUtils {
         int gap = Config.JUMP_RUNUP_CHECK.get() && cells < GapJumpPhysics.RUN_UP_MAX_CELLS
                 ? maxJumpGap(mob, GapJumpPhysics.ORDINARY_TAKEOFF, deltaY, cells + GapJumpNodeEvaluator.SOFT_RUNUP_BASE)
                 : maxJumpGap(mob, GapJumpPhysics.ORDINARY_TAKEOFF, deltaY);
+        if (deltaY < -GapJumpPhysics.JUMP_DOWN_LIMIT_BLOCKS) { // v35: глибоко вниз граф шукає не далі за це
+            gap = Math.min(gap, GapJumpNodeEvaluator.DEEP_LEVEL_MAX_SCAN_GAP);
+        }
         return gap > 0 && GapJumpRays.flightDistance(Math.abs(dx), Math.abs(dz)) <= GapJumpRays.maxFlight(gap);
     }
 

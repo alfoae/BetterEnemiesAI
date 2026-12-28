@@ -241,7 +241,7 @@ public class GapJumpNodeEvaluator extends ShapeAwareNodeEvaluator {
     /**
      * v20: максимальна дальність променів (блоків) для рівнів глибше старого -3: захист пошуку шляху від розростання вартості.
      */
-    private static final int DEEP_LEVEL_MAX_SCAN_GAP = 6;
+    static final int DEEP_LEVEL_MAX_SCAN_GAP = 6;
 
     // v20: шкода від падіння. fallProfile == null - стара логіка (фіксований нижній предел -3 без штрафів).
     private FallMath.Profile fallProfile;

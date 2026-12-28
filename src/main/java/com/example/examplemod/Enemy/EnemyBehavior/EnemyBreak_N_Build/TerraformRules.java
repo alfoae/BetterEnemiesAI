@@ -227,6 +227,14 @@ final class TerraformRules {
         private boolean verdict;
         private int seenComputeSeq = -1;
         private boolean skipGraceOnce;
+        private boolean lastRaw;
+
+        /**
+         * v35: сирий (без grace) сигнал останнього справжнього обчислення.
+         */
+        boolean lastRawBlocked() {
+            return this.lastRaw;
+        }
 
         /**
          * v34: наступне "заблоковано" одразу минає grace (паркур щойно скінчився - чекати вдруге нема чого).
@@ -262,6 +270,7 @@ final class TerraformRules {
             this.sinceTick = NO_TICK;
             this.lastObservedTick = NO_TICK;
             this.verdict = false;
+            this.lastRaw = false;
         }
 
         /**
@@ -280,6 +289,7 @@ final class TerraformRules {
                 this.verdict = false;
             }
             this.lastObservedTick = obsTick;
+            this.lastRaw = rawBlocked;
             if (!rawBlocked) {
                 this.sinceTick = NO_TICK;
                 this.verdict = false;
