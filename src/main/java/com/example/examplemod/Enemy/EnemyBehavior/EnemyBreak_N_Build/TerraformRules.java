@@ -155,6 +155,31 @@ final class TerraformRules {
     }
 
     /**
+     * v36: "вежа очевидна" - кінець часткового маршруту нижчий за ціль щонайменше на стільки блоків.
+     */
+    static final int OBVIOUS_TOWER_MIN_RISE = 3;
+    /**
+     * v36: і не далі від цілі по горизонталі: A* справді дійшов під гравця (чи його площу), а не здався на півдорозі.
+     */
+    static final double OBVIOUS_TOWER_END_RADIUS = 8.0;
+    /**
+     * v36: стільки обчислень шляху поспіль з такою ознакою - і grace пропускається (разовий збій A* не запускає вежу).
+     */
+    static final int OBVIOUS_TOWER_CONFIRMATIONS = 3;
+
+    /**
+     * v36: чи сам ЧАСТКОВИЙ маршрут уже показує, що без вежі не дістатись: він дійшов майже під гравця, але лишився помітно нижче.
+     *
+     * @param riseAboveEnd на скільки блоків ціль вища за кінець маршруту
+     * @param dx           горизонтальне зміщення кінця маршруту від цілі по X
+     * @param dz           те саме по Z
+     */
+    static boolean isObviousTower(int riseAboveEnd, int dx, int dz) {
+        return riseAboveEnd >= OBVIOUS_TOWER_MIN_RISE
+                && (double) dx * dx + (double) dz * dz <= OBVIOUS_TOWER_END_RADIUS * OBVIOUS_TOWER_END_RADIUS;
+    }
+
+    /**
      * v21: скільки тіків від ПОПЕРЕДНЬОЇ постановки блока цим мобом треба зачекати перед наступною - залежно від ПРИЧИНИ.
      * <ul>
      *   <li>міст ({@code BRIDGE_STEP}/{@code BRIDGE_UNDER_MOB}) - {@code bridgeGap} (випадкове 4-5, див. {@link #rollBridgeGap});</li>
@@ -228,17 +253,14 @@ final class TerraformRules {
         private int seenComputeSeq = -1;
         private boolean skipGraceOnce;
         private boolean lastRaw;
+        private int obviousStreak;
 
-        /**
-         * v35: сирий (без grace) сигнал останнього справжнього обчислення.
-         */
+        /** v35: сирий (без grace) сигнал останнього справжнього обчислення. */
         boolean lastRawBlocked() {
             return this.lastRaw;
         }
 
-        /**
-         * v34: наступне "заблоковано" одразу минає grace (паркур щойно скінчився - чекати вдруге нема чого).
-         */
+        /** v34: наступне "заблоковано" одразу минає grace (паркур щойно скінчився - чекати вдруге нема чого). */
         void skipGraceOnce() {
             this.skipGraceOnce = true;
         }
@@ -271,6 +293,7 @@ final class TerraformRules {
             this.lastObservedTick = NO_TICK;
             this.verdict = false;
             this.lastRaw = false;
+            this.obviousStreak = 0;
         }
 
         /**
@@ -287,6 +310,7 @@ final class TerraformRules {
             if (this.lastObservedTick != NO_TICK && obsTick - this.lastObservedTick > maxGapTicks) {
                 this.sinceTick = NO_TICK;
                 this.verdict = false;
+                this.obviousStreak = 0;
             }
             this.lastObservedTick = obsTick;
             this.lastRaw = rawBlocked;
@@ -304,6 +328,21 @@ final class TerraformRules {
                 this.skipGraceOnce = false;
             }
             this.verdict = obsTick - this.sinceTick >= graceTicks;
+            return this.verdict;
+        }
+
+        /**
+         * v36: кличте ПІСЛЯ {@link #observe} для того самого обчислення. Якщо вже {@code needed} обчислень поспіль мають очевидну
+         * причину будувати, grace вважається пройденим (далі вердикт тримається, як звичайний).
+         *
+         * @return вердикт з урахуванням цього
+         */
+        boolean observeObvious(boolean obvious, int needed, int graceTicks) {
+            this.obviousStreak = obvious ? this.obviousStreak + 1 : 0;
+            if (this.obviousStreak >= needed && this.sinceTick != NO_TICK) {
+                this.sinceTick = Math.min(this.sinceTick, this.lastObservedTick - graceTicks);
+                this.verdict = true;
+            }
             return this.verdict;
         }
     }

@@ -139,7 +139,7 @@ public final class EnemyBreak_N_BuildUtils {
     private static final int MINING_IDLE_RESET_TICKS = 5;
 
     /**
-     * ТИМЧАСОВИЙ DEBUG-ЛОГ: тонка обгортка над {@link PursuitEnemyBehavior#debugMsg} — сама лише
+     * ТИМЧАСОВИЙ DEBUG-ЛОГ: тонка обгортка над {@link PursuitEnemyBehavior# debugMsg} — сама лише
      * резолвить гравця з моба (через {@link PursuitEnemyBehavior#getTrackedPlayer}), щоб виклики
      * нижче не тягали Player окремим параметром. Видалити разом з усіма викликами нижче після
      * завершення тестування копання/будівництва.
@@ -157,28 +157,6 @@ public final class EnemyBreak_N_BuildUtils {
     }
     /** v33: найбільший поворот голови за тік: на сусідню грань (90°) - того ж тіку, розворот назад - за два тіки. */
     private static final float MAX_HEAD_TURN_PER_TICK = 100.0F;
-
-    public static boolean canOperate(Mob mob) {
-        boolean result = canOperateRaw(mob);
-        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
-        return result;
-    }
-
-    private static boolean canOperateRaw(Mob mob) {
-        if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
-        if (!(mob.level() instanceof ServerLevel level)) return false;
-        if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
-        if (!PursuitEnemyBehavior.isMemoryChasing(mob)) return false;
-        return !PursuitEnemyBehavior.isSearchModeActive(mob);
-    }
-
-    /**
-     * v35: чи заблокований шлях за останнім справжнім обчисленням, без grace-періоду. Кличте після {@link #isPathBlocked}.
-     */
-    public static boolean isRawBlocked(Mob mob) {
-        TerraformRules.BlockedTracker tracker = PATH_BLOCKED_TRACKER.get(mob);
-        return tracker != null && tracker.lastRawBlocked();
-    }
 
     /**
      * "Заблоковано" з надбавкою за різницю висот: ціль на 2+ блоки вище вважається заблокованою, якщо до неї немає ні
@@ -203,18 +181,12 @@ public final class EnemyBreak_N_BuildUtils {
      *   <li><b>Звичайний прохід</b> (сходи/схил) до цілі на 2+ вище не потребує вежі, якщо він не нерозумно довгий.</li>
      *   <li>Висота міряється до ЗЕМЛІ під гравцем (та сама ціль, що й у шляху), а не до його живої позиції: гравець, що
      *       підстрибує, додавав до різниці до 1.25 бл.</li>
+     *   <li><b>v36: очевидна вежа - без grace.</b> Якщо частковий маршрут дійшов майже під гравця, але лишився на
+     *       {@link TerraformRules#OBVIOUS_TOWER_MIN_RISE}+ блоки нижче, не піднімається (сходи) й стрибків на ньому нема, то після
+     *       {@link TerraformRules#OBVIOUS_TOWER_CONFIRMATIONS} таких обчислень поспіль чекати нема чого: інакше погоня
+     *       добігає під саму вежу, і звідти моб вертається на колонку.</li>
      * </ol>
      */
-
-    /**
-     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
-     */
-    public static int miningTicks(ServerLevel level, BlockPos pos) {
-        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
-        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
-        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
-    }
-
     public static boolean isPathBlocked(Mob mob, Vec3 chasePos) {
         TerraformRules.BlockedTracker tracker =
                 PATH_BLOCKED_TRACKER.computeIfAbsent(mob, m -> new TerraformRules.BlockedTracker());
@@ -280,8 +252,16 @@ public final class EnemyBreak_N_BuildUtils {
         }
         boolean rawBlockedNow = rawHeightBlocked || rawNavBlocked;
 
-        boolean pastGrace = tracker.observe(cache.lastRealComputeTick, rawBlockedNow, PURSUIT_GRACE_PERIOD_TICKS,
-                observationGapLimit());
+        tracker.observe(cache.lastRealComputeTick, rawBlockedNow, PURSUIT_GRACE_PERIOD_TICKS, observationGapLimit());
+        // v36: маршрут сам доводить, що без вежі не дістатись - grace не чекаємо (див. javadoc)
+        boolean obvious = rawBlockedNow && isObviousTowerRoute(mob, navPath, pathTarget);
+        boolean pastGrace = tracker.observeObvious(obvious, TerraformRules.OBVIOUS_TOWER_CONFIRMATIONS,
+                PURSUIT_GRACE_PERIOD_TICKS);
+        cache.confirmFresh = obvious && !pastGrace; // підтвердження - новим A*, а не тим самим шляхом навігатора
+        if (obvious) {
+            gateLog(mob, "tower-obvious", () -> "частковий маршрут дійшов під гравця, але лишився нижче: вежа очевидна "
+                    + "(grace пропускається після " + TerraformRules.OBVIOUS_TOWER_CONFIRMATIONS + " таких поспіль)");
+        }
         scheduleFresh(cache, false, tracker, rawBlockedNow, pastGrace);
 
         // ТИМЧАСОВИЙ DEBUG: раз/сек - показує сирі причини, виправдання й спільний статус grace-періоду.
@@ -298,6 +278,35 @@ public final class EnemyBreak_N_BuildUtils {
                     rawHeightBlocked, rawNavBlocked, rawBlockedNow, pastGrace, tracker, cache);
         }
         return pastGrace;
+    }
+
+    public static boolean canOperate(Mob mob) {
+        boolean result = canOperateRaw(mob);
+        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
+        return result;
+    }
+
+    private static boolean canOperateRaw(Mob mob) {
+        if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
+        if (!(mob.level() instanceof ServerLevel level)) return false;
+        if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
+        if (!PursuitEnemyBehavior.isMemoryChasing(mob)) return false;
+        return !PursuitEnemyBehavior.isSearchModeActive(mob);
+    }
+
+    /**
+     * v36: ознака "очевидної вежі" для {@link #isPathBlocked}, див. {@link TerraformRules#isObviousTower}.
+     */
+    private static boolean isObviousTowerRoute(Mob mob, Path path, BlockPos target) {
+        // canOperate: інакше (mobGriefing=false тощо) погоня віддала б керування здалеку, а будувати нікому
+        if (path == null || path.canReach() || !mob.onGround() || !canOperate(mob) || !PursuitEnemyBehavior.isLiveChasing(mob)
+                || !needsClimb(mob, target)) {
+            return false;
+        }
+        Node end = path.getEndNode();
+        // маршрут піднімається (сходи) чи має стрибки - спершу пройти його (звичайний grace)
+        return end != null && end.y - feetCell(mob).getY() < 2 && !GapJumpUtils.hasJumpAhead(path, mob)
+                && TerraformRules.isObviousTower(target.getY() - end.y, end.x - target.getX(), end.z - target.getZ());
     }
 
     /**
@@ -388,6 +397,15 @@ public final class EnemyBreak_N_BuildUtils {
         gateLog(mob, "route-ahead", () -> "попереду маршрут паркуром (повний чи частковий): не 'заблоковано', "
                 + "спершу пройти його");
         return true;
+    }
+
+    /**
+     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
+     */
+    public static int miningTicks(ServerLevel level, BlockPos pos) {
+        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
+        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
+        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
     }
 
     private static double horizontalDistance(Mob mob, BlockPos pos) {
@@ -843,35 +861,6 @@ public final class EnemyBreak_N_BuildUtils {
     }
 
     /**
-     * v33: гравець ставить і копає лише те, на що дивиться. Повертає голову моба на {@code target} і каже, чи він уже туди
-     * дивиться. {@code instant} - аварійні постановки (клатч, виступ спуску, підлога під ногами при падінні): ривок мишею.
-     */
-    private static boolean turnHeadTo(Mob mob, Vec3 target, boolean instant) {
-        Vec3 to = target.subtract(mob.getEyePosition());
-        double horizontal = Math.sqrt(to.x * to.x + to.z * to.z);
-        float yaw = horizontal < 1.0E-4D ? mob.getYHeadRot() : (float) (Mth.atan2(to.z, to.x) * (180.0D / Math.PI)) - 90.0F;
-        float pitch = (float) -(Mth.atan2(to.y, horizontal) * (180.0D / Math.PI));
-        double angle = Math.toDegrees(Math.acos(Mth.clamp(mob.getViewVector(1.0F).dot(to.normalize()), -1.0D, 1.0D)));
-        mob.getLookControl().setLookAt(target.x, target.y, target.z, MAX_HEAD_TURN_PER_TICK, 90.0F);
-        if (!instant && angle > MAX_HEAD_TURN_PER_TICK) {
-            return false; // LookControl довертає голову наприкінці тіку
-        }
-        mob.setYHeadRot(yaw);
-        mob.setXRot(pitch);
-        return true;
-    }
-
-    private static final class Mining {
-        private final BlockPos pos;
-        private int ticks;
-        private int lastTick;
-
-        private Mining(BlockPos pos) {
-            this.pos = pos;
-        }
-    }
-
-    /**
      * Повертає закешований (на цей тік, для цієї цілі) {@link Path}, рахуючи {@code createPath()}
      * лише якщо ще не рахували. Викликається і з {@link #isNavigationBlocked}, і напряму з
      * {@code PursuitEnemyMeleeBehavior.tick()} — щоб реальний рух ішов по ТОМУ САМОМУ шляху, який
@@ -899,6 +888,11 @@ public final class EnemyBreak_N_BuildUtils {
         // v20: вежа просила свіжий шлях (requestFreshPath) - рівно один справжній перерахунок мимо тіку-кешу й тротлінгу.
         boolean forced = cache.forceFresh;
         cache.forceFresh = false;
+        // v36: підтвердження "очевидної вежі" - такий самий справжній A*, але з наступного тіку (не два createPath в одному)
+        if (cache.confirmFresh && mob.tickCount != cache.lastRealComputeTick) {
+            cache.confirmFresh = false;
+            forced = true;
+        }
 
         if (!forced && cache.tickComputed == mob.tickCount && pathTarget.equals(cache.pathTarget)) {
             return cache.path;
@@ -969,6 +963,35 @@ public final class EnemyBreak_N_BuildUtils {
             dbgPathCompute(mob, pathTarget, path, forced, targetChanged, prevComputeTick, cache);
         }
         return path;
+    }
+
+    /**
+     * v33: гравець ставить і копає лише те, на що дивиться. Повертає голову моба на {@code target} і каже, чи він уже туди
+     * дивиться. {@code instant} - аварійні постановки (клатч, виступ спуску, підлога під ногами при падінні): ривок мишею.
+     */
+    private static boolean turnHeadTo(Mob mob, Vec3 target, boolean instant) {
+        Vec3 to = target.subtract(mob.getEyePosition());
+        double horizontal = Math.sqrt(to.x * to.x + to.z * to.z);
+        float yaw = horizontal < 1.0E-4D ? mob.getYHeadRot() : (float) (Mth.atan2(to.z, to.x) * (180.0D / Math.PI)) - 90.0F;
+        float pitch = (float) -(Mth.atan2(to.y, horizontal) * (180.0D / Math.PI));
+        double angle = Math.toDegrees(Math.acos(Mth.clamp(mob.getViewVector(1.0F).dot(to.normalize()), -1.0D, 1.0D)));
+        mob.getLookControl().setLookAt(target.x, target.y, target.z, MAX_HEAD_TURN_PER_TICK, 90.0F);
+        if (!instant && angle > MAX_HEAD_TURN_PER_TICK) {
+            return false; // LookControl довертає голову наприкінці тіку
+        }
+        mob.setYHeadRot(yaw);
+        mob.setXRot(pitch);
+        return true;
+    }
+
+    private static final class Mining {
+        private final BlockPos pos;
+        private int ticks;
+        private int lastTick;
+
+        private Mining(BlockPos pos) {
+            this.pos = pos;
+        }
     }
 
     private static boolean isPassableColumn(Level level, BlockPos pos) {
@@ -1322,6 +1345,8 @@ public final class EnemyBreak_N_BuildUtils {
         int wantFreshTickNav = TerraformRules.NO_TICK;
         // v20: наступний getOrComputePath зобов'язаний порахувати шлях СПРАВЖНЬО (див. requestFreshPath).
         boolean forceFresh = false;
+        // v36: те саме, але з наступного тіку - isPathBlocked перевіряє "очевидну вежу" новим обчисленням.
+        boolean confirmFresh = false;
     }
 
     /**
