@@ -1,6 +1,7 @@
 package com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior;
 
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build.EnemyBreak_N_BuildUtils;
+import com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build.TowerApproach;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpAssistGoal;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.GapJumpUtils;
 import com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump.Run_N_JumpUtils;
@@ -160,6 +161,8 @@ public class PursuitEnemyMeleeBehavior extends Goal {
      * НЕ форсимо це через пріоритет Goal-ів (build/dig раніше примусово перебивали цей Goal по
      * прапорцях — і саме це ламало трекінг гравця, підтверджено A/B тестом; тепер pursuit сам
      * чемно звільняє прапорці, а не його виривають посеред такту).
+     * <p>
+     * v37: якщо потрібна вежа, спершу не віддаємо керування, а самі ведемо моба на вибрану точку ({@link TowerApproach}).
      */
     private boolean shouldYieldToTerraforming() {
         if (!this.canYieldToTerraforming) {
@@ -169,7 +172,7 @@ public class PursuitEnemyMeleeBehavior extends Goal {
         if (chasePos == null) {
             return false;
         }
-        return EnemyBreak_N_BuildUtils.isPathBlocked(this.mob, chasePos);
+        return TowerApproach.pursuitShouldYield(this.mob, chasePos);
     }
 
     /**
@@ -258,12 +261,19 @@ public class PursuitEnemyMeleeBehavior extends Goal {
         // "[PATH DEBUG]" логом: різні результати для тієї самої цілі того самого тіку). Тепер
         // беремо ГОТОВИЙ Path із того самого спільного кешу, яким користуються і Build/Dig -
         // реальний createPath() рахується не більше разу на тік на моба, хто б не питав першим.
-        Path sharedPath = EnemyBreak_N_BuildUtils.getOrComputePath(this.mob, chasePos);
+        // v37: коли вирішено будувати вежу, ведемо не на гравця, а на точку вежі (паркур дорогою - як завжди)
+        boolean toTowerPoint = TowerApproach.walkingPoint(this.mob) != null;
+        Path sharedPath = toTowerPoint ? null : EnemyBreak_N_BuildUtils.getOrComputePath(this.mob, chasePos);
         // v17: вхід на паркур з нижчого рівня (перший стрибок шляху стартує з клітинки ВИЩЕ за моба): на перший блок треба
         // ВЗІЙТИ ванільним стрибком-підйомом, а зі спринту він летить ~5 блоків і по блоку 1x1 промахується. Тож перед входом
         // іде пішки (див. GapJumpUtils.shouldCreepToEntry); звичайні підйоми по сходах цим не гальмуються.
         boolean creepToEntry = GapJumpUtils.shouldCreepToEntry(this.mob);
-        this.mob.getNavigation().moveTo(sharedPath, creepToEntry ? GapJumpUtils.ENTRY_CREEP_SPEED_MODIFIER : sprintSpeed);
+        double speed = creepToEntry ? GapJumpUtils.ENTRY_CREEP_SPEED_MODIFIER : sprintSpeed;
+        if (toTowerPoint) {
+            TowerApproach.steer(this.mob, speed);
+        } else {
+            this.mob.getNavigation().moveTo(sharedPath, speed);
+        }
         this.mob.getLookControl().setLookAt(
                 chasePos.x, chasePos.y + this.mob.getBbHeight() * 0.5, chasePos.z, 30.0F, 30.0F);
         Run_N_JumpUtils.applyDefaultRun(this.mob);

@@ -2,6 +2,7 @@ package com.example.examplemod.Enemy.EnemyMovement.Run_N_Jump;
 
 import com.example.examplemod.Config;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build.EnemyBreak_N_BuildUtils;
+import com.example.examplemod.Enemy.EnemyBehavior.EnemyBreak_N_Build.TowerApproach;
 import com.example.examplemod.Enemy.EnemyBehavior.EnemyPursuit_N_Search.PursuitBehavior.PursuitEnemyBehavior;
 import com.example.examplemod.Enemy.EnemyMovement.SafeFall.DropNode;
 import com.example.examplemod.Enemy.EnemyMovement.SafeFall.LedgeHint;
@@ -641,6 +642,13 @@ public final class GapJumpUtils {
         }
         // "Свіжий" = порахований від ПОТОЧНОГО місця (моб щойно приземлився), а не застиглий тротлінгом
         // недосяжності відповідь, порахована ще до стрибка (інакше ланцюжок обривався, а моб стояв ~1 с).
+        // v37: погоня веде на точку вежі - і ланцюжок стрибків має вести туди ж, а не на гравця
+        BlockPos towerPoint = TowerApproach.walkingPoint(mob);
+        if (towerPoint != null) {
+            mob.getNavigation().stop(); // інакше createPath() віддав би старий шлях
+            Path toPoint = mob.getNavigation().createPath(towerPoint, 0);
+            return toPoint == null || toPoint.getNodeCount() < 2 ? null : findJumpSegmentInPath(toPoint, 0, mob);
+        }
         EnemyBreak_N_BuildUtils.invalidatePathCache(mob);
         Path path = EnemyBreak_N_BuildUtils.getOrComputePath(mob, chasePos);
         if (path == null || path.getNodeCount() < 2) {

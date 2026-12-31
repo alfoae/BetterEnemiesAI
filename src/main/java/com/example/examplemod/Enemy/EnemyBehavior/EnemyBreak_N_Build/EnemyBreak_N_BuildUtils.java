@@ -14,6 +14,7 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
@@ -29,6 +30,7 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.Supplier;
 
@@ -139,7 +141,7 @@ public final class EnemyBreak_N_BuildUtils {
     private static final int MINING_IDLE_RESET_TICKS = 5;
 
     /**
-     * ТИМЧАСОВИЙ DEBUG-ЛОГ: тонка обгортка над {@link PursuitEnemyBehavior# debugMsg} — сама лише
+     * ТИМЧАСОВИЙ DEBUG-ЛОГ: тонка обгортка над {@link PursuitEnemyBehavior#debugMsg} — сама лише
      * резолвить гравця з моба (через {@link PursuitEnemyBehavior#getTrackedPlayer}), щоб виклики
      * нижче не тягали Player окремим параметром. Видалити разом з усіма викликами нижче після
      * завершення тестування копання/будівництва.
@@ -157,6 +159,35 @@ public final class EnemyBreak_N_BuildUtils {
     }
     /** v33: найбільший поворот голови за тік: на сусідню грань (90°) - того ж тіку, розворот назад - за два тіки. */
     private static final float MAX_HEAD_TURN_PER_TICK = 100.0F;
+
+    public static boolean canOperate(Mob mob) {
+        boolean result = canOperateRaw(mob);
+        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
+        return result;
+    }
+
+    private static boolean canOperateRaw(Mob mob) {
+        if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
+        if (!(mob.level() instanceof ServerLevel level)) return false;
+        if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
+        if (!PursuitEnemyBehavior.isMemoryChasing(mob)) return false;
+        return !PursuitEnemyBehavior.isSearchModeActive(mob);
+    }
+
+    /**
+     * v36: ознака "очевидної вежі" для {@link #isPathBlocked}, див. {@link TerraformRules#isObviousTower}.
+     */
+    private static boolean isObviousTowerRoute(Mob mob, Path path, BlockPos target) {
+        // canOperate: інакше (mobGriefing=false тощо) погоня віддала б керування здалеку, а будувати нікому
+        if (path == null || path.canReach() || !mob.onGround() || !canOperate(mob) || !PursuitEnemyBehavior.isLiveChasing(mob)
+                || !needsClimb(mob, target)) {
+            return false;
+        }
+        Node end = path.getEndNode();
+        // маршрут піднімається (сходи) чи має стрибки - спершу пройти його (звичайний grace)
+        return end != null && end.y - feetCell(mob).getY() < 2 && !GapJumpUtils.hasJumpAhead(path, mob)
+                && TerraformRules.isObviousTower(target.getY() - end.y, end.x - target.getX(), end.z - target.getZ());
+    }
 
     /**
      * "Заблоковано" з надбавкою за різницю висот: ціль на 2+ блоки вище вважається заблокованою, якщо до неї немає ні
@@ -280,35 +311,6 @@ public final class EnemyBreak_N_BuildUtils {
         return pastGrace;
     }
 
-    public static boolean canOperate(Mob mob) {
-        boolean result = canOperateRaw(mob);
-        BuildDebug.canOperate(mob, result); // v30: у лог іде лише ЗМІНА вердикту разом із причиною (див. BuildDebug.canOperate)
-        return result;
-    }
-
-    private static boolean canOperateRaw(Mob mob) {
-        if (!Config.ENABLE_MOB_TERRAFORMING.get()) return false;
-        if (!(mob.level() instanceof ServerLevel level)) return false;
-        if (!level.getGameRules().getBoolean(GameRules.RULE_MOBGRIEFING)) return false;
-        if (!PursuitEnemyBehavior.isMemoryChasing(mob)) return false;
-        return !PursuitEnemyBehavior.isSearchModeActive(mob);
-    }
-
-    /**
-     * v36: ознака "очевидної вежі" для {@link #isPathBlocked}, див. {@link TerraformRules#isObviousTower}.
-     */
-    private static boolean isObviousTowerRoute(Mob mob, Path path, BlockPos target) {
-        // canOperate: інакше (mobGriefing=false тощо) погоня віддала б керування здалеку, а будувати нікому
-        if (path == null || path.canReach() || !mob.onGround() || !canOperate(mob) || !PursuitEnemyBehavior.isLiveChasing(mob)
-                || !needsClimb(mob, target)) {
-            return false;
-        }
-        Node end = path.getEndNode();
-        // маршрут піднімається (сходи) чи має стрибки - спершу пройти його (звичайний grace)
-        return end != null && end.y - feetCell(mob).getY() < 2 && !GapJumpUtils.hasJumpAhead(path, mob)
-                && TerraformRules.isObviousTower(target.getY() - end.y, end.x - target.getX(), end.z - target.getZ());
-    }
-
     /**
      * v18: чи триває паркур для цього моба: GapJumpAssistGoal активний АБО був активний щойно
      * ({@link TerraformRules#PARKOUR_COOLDOWN_TICKS}). Між двома стрибками ланцюжка й після приземлення ціль на 1-3 тіки
@@ -400,12 +402,12 @@ public final class EnemyBreak_N_BuildUtils {
     }
 
     /**
-     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
+     * v37: TowerApproach довів моба до точки вежі. Поки той біг, шлях до гравця не рахувався, тож grace почався б знову:
+     * наступне справжнє обчислення, якщо шлях заблокований, вирішальне одразу.
      */
-    public static int miningTicks(ServerLevel level, BlockPos pos) {
-        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
-        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
-        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
+    static void confirmBlocked(Mob mob) {
+        PATH_BLOCKED_TRACKER.computeIfAbsent(mob, m -> new TerraformRules.BlockedTracker()).skipGraceOnce();
+        invalidatePathCache(mob);
     }
 
     private static double horizontalDistance(Mob mob, BlockPos pos) {
@@ -521,6 +523,15 @@ public final class EnemyBreak_N_BuildUtils {
         }
         cache.consecutiveUnreachableTicks = 0;
         cache.tickComputed = -1;
+    }
+
+    /**
+     * v33: скільки тіків копати блок: тір моба ({@link MiningTierData}); твердіші за булижник - пропорційно довше.
+     */
+    public static int miningTicks(ServerLevel level, BlockPos pos) {
+        int base = MiningTierData.get(level.getServer()).getTicksPerBlock();
+        float hardness = level.getBlockState(pos).getDestroySpeed(level, pos);
+        return hardness <= COBBLESTONE_HARDNESS ? base : Math.round(base * hardness / COBBLESTONE_HARDNESS);
     }
 
     private static int recomputeIntervalFor(int consecutiveUnreachableTicks) {
@@ -861,6 +872,25 @@ public final class EnemyBreak_N_BuildUtils {
     }
 
     /**
+     * v33: гравець ставить і копає лише те, на що дивиться. Повертає голову моба на {@code target} і каже, чи він уже туди
+     * дивиться. {@code instant} - аварійні постановки (клатч, виступ спуску, підлога під ногами при падінні): ривок мишею.
+     */
+    private static boolean turnHeadTo(Mob mob, Vec3 target, boolean instant) {
+        Vec3 to = target.subtract(mob.getEyePosition());
+        double horizontal = Math.sqrt(to.x * to.x + to.z * to.z);
+        float yaw = horizontal < 1.0E-4D ? mob.getYHeadRot() : (float) (Mth.atan2(to.z, to.x) * (180.0D / Math.PI)) - 90.0F;
+        float pitch = (float) -(Mth.atan2(to.y, horizontal) * (180.0D / Math.PI));
+        double angle = Math.toDegrees(Math.acos(Mth.clamp(mob.getViewVector(1.0F).dot(to.normalize()), -1.0D, 1.0D)));
+        mob.getLookControl().setLookAt(target.x, target.y, target.z, MAX_HEAD_TURN_PER_TICK, 90.0F);
+        if (!instant && angle > MAX_HEAD_TURN_PER_TICK) {
+            return false; // LookControl довертає голову наприкінці тіку
+        }
+        mob.setYHeadRot(yaw);
+        mob.setXRot(pitch);
+        return true;
+    }
+
+    /**
      * Повертає закешований (на цей тік, для цієї цілі) {@link Path}, рахуючи {@code createPath()}
      * лише якщо ще не рахували. Викликається і з {@link #isNavigationBlocked}, і напряму з
      * {@code PursuitEnemyMeleeBehavior.tick()} — щоб реальний рух ішов по ТОМУ САМОМУ шляху, який
@@ -929,14 +959,18 @@ public final class EnemyBreak_N_BuildUtils {
         }
 
         int prevComputeTick = cache.lastRealComputeTick; // v30: лише для логу (скільки тіків минуло між двома справжніми розрахунками)
-        if (forced) {
+        // v37: поки погоня веде на точку вежі, навігатор зайнятий нею - шлях до гравця рахуємо окремим пошуком
+        boolean aside = TowerApproach.walkingPoint(mob) != null;
+        if (forced && !aside) {
             // v32: ванільний PathNavigation.createPath() НЕ рахує нічого, а віддає НАЯВНИЙ шлях навігатора, поки той не дойдений і ціль
             // та сама (this.path != null && !isDone() && targets.contains(targetPos)). Тож "свіжа" проба вежі (requestFreshPath) у логах
             // повертала ТОЙ САМИЙ 3-вузловий шлях (next=2) по ~5 с поспіль і не бачила щойно поставлених блоків мосту. Скидаємо шлях
             // навігатора ПЕРЕД обчисленням - тоді createPath() гарантовано запускає справжній A*.
             mob.getNavigation().stop();
         }
-        Path path = mob.getNavigation().createPath(pathTarget, 0);
+        Path path = aside
+                ? TowerApproach.searchAside(mob, Set.of(pathTarget), (float) mob.getAttributeValue(Attributes.FOLLOW_RANGE))
+                : mob.getNavigation().createPath(pathTarget, 0);
         cache.lastRealComputeTick = mob.tickCount;
         cache.computeSeq++;
         cache.consecutiveUnreachableTicks = (path != null && path.canReach()) ? 0 : cache.consecutiveUnreachableTicks + 1;
@@ -963,25 +997,6 @@ public final class EnemyBreak_N_BuildUtils {
             dbgPathCompute(mob, pathTarget, path, forced, targetChanged, prevComputeTick, cache);
         }
         return path;
-    }
-
-    /**
-     * v33: гравець ставить і копає лише те, на що дивиться. Повертає голову моба на {@code target} і каже, чи він уже туди
-     * дивиться. {@code instant} - аварійні постановки (клатч, виступ спуску, підлога під ногами при падінні): ривок мишею.
-     */
-    private static boolean turnHeadTo(Mob mob, Vec3 target, boolean instant) {
-        Vec3 to = target.subtract(mob.getEyePosition());
-        double horizontal = Math.sqrt(to.x * to.x + to.z * to.z);
-        float yaw = horizontal < 1.0E-4D ? mob.getYHeadRot() : (float) (Mth.atan2(to.z, to.x) * (180.0D / Math.PI)) - 90.0F;
-        float pitch = (float) -(Mth.atan2(to.y, horizontal) * (180.0D / Math.PI));
-        double angle = Math.toDegrees(Math.acos(Mth.clamp(mob.getViewVector(1.0F).dot(to.normalize()), -1.0D, 1.0D)));
-        mob.getLookControl().setLookAt(target.x, target.y, target.z, MAX_HEAD_TURN_PER_TICK, 90.0F);
-        if (!instant && angle > MAX_HEAD_TURN_PER_TICK) {
-            return false; // LookControl довертає голову наприкінці тіку
-        }
-        mob.setYHeadRot(yaw);
-        mob.setXRot(pitch);
-        return true;
     }
 
     private static final class Mining {

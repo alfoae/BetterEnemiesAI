@@ -131,10 +131,8 @@ public final class TowerZoneData {
     private final Map<UUID, Predicted> predicted = new HashMap<>();
     // v35: пішохідна площа гравця з ОСТАННЬОГО скану на землі (не росте: це "де він зараз"), туди стрибає/мостить моб
     private final Map<Long, Integer> walkPlatform = new HashMap<>();
-    private long lastPredictScanGameTime = Long.MIN_VALUE;
-
-    private TowerZoneData() {
-    }
+    // v37: площа кожного гравця з його ОСТАННЬОГО скану (не накопичена) і кільце заборони саме навколо неї - ціль TowerApproach
+    private final Map<UUID, CurrentPlatform> currentPlatforms = new HashMap<>();
 
     private static void mergeInto(UUID primaryId, Player other, ServerLevel level, long now) {
         UUID otherId = other.getUUID();
@@ -174,6 +172,28 @@ public final class TowerZoneData {
         if (otherWasNew) {
             merged.rescan(level, other, now);
         }
+    }
+    private long lastPredictScanGameTime = Long.MIN_VALUE;
+
+    /**
+     * "чи ця (x,z)-колонка взагалі колись потрапляє в буфер на БУДЬ-ЯКІЙ висоті" — але, на
+     * відміну від {@link #isInsideZone}, це НЕ "чесна" лінія партиклів, а вже розширена на
+     * {@link #BUILD_GAP_EXTRA_BLOCKS}: саме цей (ширший) варіант використовують усі рішення
+     * підйому в {@code TowerClimbGoal} (де стартувати, чи "з'їла" зона колонку під час росту, чи
+     * вже вийшли з неї після сайдстепу) — щоб моб завжди лишав видимий проміжок ЗА лінією
+     * партиклів, а не впритул до неї (партикли й пошук виходу за побудовою СУСІДНІ, тож самого
+     * reach для проміжку не досить, потрібне окреме додаткове кільце).
+     */
+    public boolean isColumnInsideFootprint(int x, int z) {
+        long key = PlatformScanner.key(x, z);
+        if (this.buildExclusionXZ.contains(key)) return true;
+        for (Predicted prediction : this.predicted.values()) { // v34: і там, куди гравець зараз летить
+            if (prediction.exclusion().contains(key)) return true;
+        }
+        return false;
+    }
+
+    private TowerZoneData() {
     }
 
     /**
@@ -264,21 +284,10 @@ public final class TowerZoneData {
     }
 
     /**
-     * "чи ця (x,z)-колонка взагалі колись потрапляє в буфер на БУДЬ-ЯКІЙ висоті" — але, на
-     * відміну від {@link #isInsideZone}, це НЕ "чесна" лінія партиклів, а вже розширена на
-     * {@link #BUILD_GAP_EXTRA_BLOCKS}: саме цей (ширший) варіант використовують усі рішення
-     * підйому в {@code TowerClimbGoal} (де стартувати, чи "з'їла" зона колонку під час росту, чи
-     * вже вийшли з неї після сайдстепу) — щоб моб завжди лишав видимий проміжок ЗА лінією
-     * партиклів, а не впритул до неї (партикли й пошук виходу за побудовою СУСІДНІ, тож самого
-     * reach для проміжку не досить, потрібне окреме додаткове кільце).
+     * v34: чи зону вже хоч раз проскановано (або є прогноз). Без цього "поза кільцем" виглядає вся карта.
      */
-    public boolean isColumnInsideFootprint(int x, int z) {
-        long key = PlatformScanner.key(x, z);
-        if (this.buildExclusionXZ.contains(key)) return true;
-        for (Predicted prediction : this.predicted.values()) { // v34: і там, куди гравець зараз летить
-            if (prediction.exclusion().contains(key)) return true;
-        }
-        return false;
+    public boolean hasData() {
+        return this.lastScanGameTime != Long.MIN_VALUE || !this.predicted.isEmpty();
     }
 
     /**
@@ -402,30 +411,13 @@ public final class TowerZoneData {
         return localRoof != null && pos.getY() <= localRoof;
     }
 
-    /**
-     * v34: чи зону вже хоч раз проскановано (або є прогноз). Без цього "поза кільцем" виглядає вся карта.
-     */
-    public boolean hasData() {
-        return this.lastScanGameTime != Long.MIN_VALUE || !this.predicted.isEmpty();
-    }
-
-    /**
-     * v35: чи стоїть ({@code y} - клітинка ніг, з похибкою на блок) на пішохідній площі гравця.
-     */
+    /** v35: чи стоїть ({@code y} - клітинка ніг, з похибкою на блок) на пішохідній площі гравця. */
     public boolean isOnWalkPlatform(int x, int y, int z) {
         Integer tileY = this.walkPlatform.get(PlatformScanner.key(x, z));
         return tileY != null && Math.abs(tileY - y) <= 1;
     }
 
-    /**
-     * "не контактує з прірвою" — усі 4 сусіди теж є у відомій площі (тобто не самий край, де
-     * знизу може виявитись відкритий космос). Клітинки, яких немає в {@link #platformColumns}
-     * взагалі, автоматично "небезпечні" (рахуємо невідоме як ризиковане, а не як безпечне).
-     */
-
-    /**
-     * v35: клітинки пішохідної площі не далі {@code radius} по кожній осі від {@code center}.
-     */
+    /** v35: клітинки пішохідної площі не далі {@code radius} по кожній осі від {@code center}. */
     public List<BlockPos> walkTilesWithin(BlockPos center, int radius) {
         List<BlockPos> tiles = new ArrayList<>();
         for (Map.Entry<Long, Integer> entry : this.walkPlatform.entrySet()) {
@@ -439,8 +431,47 @@ public final class TowerZoneData {
     }
 
     /**
-     * v35: колонки впритул ЗОВНІ кільця заборони - найближчі до площі місця для вежі з будь-якого боку.
+     * "не контактує з прірвою" — усі 4 сусіди теж є у відомій площі (тобто не самий край, де
+     * знизу може виявитись відкритий космос). Клітинки, яких немає в {@link #platformColumns}
+     * взагалі, автоматично "небезпечні" (рахуємо невідоме як ризиковане, а не як безпечне).
      */
+
+    /**
+     * v37: клітинки одразу за кільцем заборони навколо ПОТОЧНОЇ площі гравця. Накопичена зона росте й пам'ятає старі площі,
+     * тож бігти треба не на її край; будувати всередині старих кілець, як і раніше, не можна.
+     */
+    public Set<Long> currentPlatformEdge(Player player) {
+        CurrentPlatform now = this.currentPlatforms.get(player.getUUID());
+        if (now == null) return footprintEdge();
+        Set<Long> edge = new HashSet<>();
+        for (long key : now.inside()) {
+            int x = PlatformScanner.unpackX(key);
+            int z = PlatformScanner.unpackZ(key);
+            for (Direction dir : Direction.Plane.HORIZONTAL) {
+                int nx = x + dir.getStepX();
+                int nz = z + dir.getStepZ();
+                if (!now.inside().contains(PlatformScanner.key(nx, nz)) && !isColumnInsideFootprint(nx, nz)) {
+                    edge.add(PlatformScanner.key(nx, nz));
+                }
+            }
+        }
+        return edge.isEmpty() ? footprintEdge() : edge;
+    }
+
+    /**
+     * v37: горизонтальна відстань від колонки до поточної площі гравця (до самого гравця, якщо площу ще не скановано).
+     */
+    public double distanceToCurrentPlatform(Player player, int x, int z) {
+        CurrentPlatform now = this.currentPlatforms.get(player.getUUID());
+        if (now == null) return Math.hypot(x - player.getX(), z - player.getZ());
+        double best = Double.MAX_VALUE;
+        for (long key : now.columns()) {
+            best = Math.min(best, Math.hypot(PlatformScanner.unpackX(key) - x, PlatformScanner.unpackZ(key) - z));
+        }
+        return best;
+    }
+
+    /** v35: колонки впритул ЗОВНІ кільця заборони - найближчі до площі місця для вежі з будь-якого боку. */
     public Set<Long> footprintEdge() {
         Set<Long> inside = new HashSet<>(this.buildExclusionXZ);
         for (Predicted prediction : this.predicted.values()) inside.addAll(prediction.exclusion());
@@ -454,27 +485,6 @@ public final class TowerZoneData {
             }
         }
         return edge;
-    }
-
-    private BlockPos findLandingTile(BlockPos preferNearestTo, boolean requireSafe) {
-        BlockPos best = null;
-        long bestDistSq = Long.MAX_VALUE;
-        // v35: сідаємо лише туди, звідки до гравця можна дійти пішки
-        Map<Long, Integer> tiles = this.walkPlatform.isEmpty() ? this.platformColumns : this.walkPlatform;
-        for (Map.Entry<Long, Integer> entry : tiles.entrySet()) {
-            int x = PlatformScanner.unpackX(entry.getKey());
-            int z = PlatformScanner.unpackZ(entry.getKey());
-            if (requireSafe && !allNeighborsKnown(x, z)) continue;
-
-            long dx = x - preferNearestTo.getX();
-            long dz = z - preferNearestTo.getZ();
-            long distSq = dx * dx + dz * dz;
-            if (distSq < bestDistSq) {
-                bestDistSq = distSq;
-                best = new BlockPos(x, entry.getValue(), z);
-            }
-        }
-        return best;
     }
 
     public boolean isSafeLandingTile(int x, int z) {
@@ -523,6 +533,98 @@ public final class TowerZoneData {
         }
         Long nearest = nearestZoneCellKey(x, z);
         return nearest != null ? this.bufferedFootprintXZ.get(nearest) : Integer.MIN_VALUE;
+    }
+
+    private void rescan(ServerLevel level, Player player, long now) {
+        // ФІКС (живий тест: "стрибаю - зона росте на 2 блоки, не на 1"): getOnPos() під час
+        // польоту (не на землі) - це НЕ реальна опорна поверхня, а груба floor(поточний_Y - 0.2)
+        // від фактичної висоти гравця в повітрі; на звичайному стрибку без буста (~1.25 блока)
+        // саме через це заокруглення воно може стрибнути одразу на 2, а не на 1, залежно від
+        // дробової частини Y, з якої стрибок почався. lastScanGameTime свідомо НЕ чіпаємо -
+        // наступний тік одразу спробує ще раз (а не жде повний новий SCAN_INTERVAL_TICKS), тож
+        // це лише невелика затримка до приземлення, а не пропущене сканування.
+        if (!player.onGround()) {
+            if (BuildDebug.on()) {
+                BuildDebug.changeGlobal(DebugLog.Cat.ZONE, "scan-air|" + player.getUUID(), "повітря", 3000L, () ->
+                        "СКАН-ЗОНИ ВІДКЛАДЕНО: гравець " + player.getName().getString() + " у повітрі (onGround=false) - getOnPos() у польоті"
+                                + " ненадійний, чекаю приземлення; lastScanGameTime не чіпаю (спроба щотіку)");
+            }
+            return;
+        }
+
+        this.lastScanGameTime = now;
+        this.predicted.remove(player.getUUID()); // v34: гравець на землі - прогноз замінює справжній скан
+        this.walkPlatform.clear();
+        final long scanStartNanos = System.nanoTime(); // v30 DEBUG: скільки мкс іде на скан (для діагностики лагів)
+
+        BlockPos standingPos = player.getOnPos().above();
+        PlatformScanner.Result result = PlatformScanner.scan(
+                level, standingPos,
+                Config.TOWER_ZONE_SCAN_RADIUS.get(),
+                Config.TOWER_ZONE_GAP_MERGE_BLOCKS.get());
+        this.walkPlatform.putAll(result.walk());
+
+        double attackRange = PlayerReachUtils.getRawEntityInteractionRange(player);
+        double blockRange = PlayerReachUtils.getRawBlockInteractionRange(player);
+        double rawReach = PlayerReachUtils.getCombinedRawReach(player); // = max(attackRange, blockRange) + 2
+        double cappedReach = PlayerReachUtils.getReachCappedForZoneSizing(player);
+        int reachBlocks = (int) Math.ceil(cappedReach);
+
+        Set<Long> columnsNow = new HashSet<>(result.columns().keySet());
+        this.currentPlatforms.put(player.getUUID(), new CurrentPlatform(columnsNow,
+                bufferBoundary(columnsNow, reachBlocks + BUILD_GAP_EXTRA_BLOCKS, cappedReach + BUILD_GAP_EXTRA_BLOCKS)));
+
+        for (Map.Entry<Long, Integer> entry : result.columns().entrySet()) {
+            // МОНОТОННО щодо ЧЛЕНСТВА (ключ ніколи не видаляється), але Y перезаписуємо на
+            // актуальний з цього скану - для посадки важливо знати РЕАЛЬНУ поверхню зараз, а не
+            // історичну (на відміну від самого факту "ця колонка колись була площею", який має
+            // лишатись назавжди заради буфера/безпеки).
+            this.platformColumns.put(entry.getKey(), entry.getValue());
+        }
+
+        this.full7x7Center = result.full7x7Center(); // "живе" значення цього скану, див. джавадок класу
+
+        // ФІКС ("дах до неба по сходах"): дах тепер рахуємо ПОКЛІТИННО від НАЙБЛИЖЧОЇ ділянки
+        // площі, а не одним глобальним максимумом по всій накопиченій площі - див. клас-джавадок
+        // і javadoc bufferBoundaryWithRoof.
+        Map<Long, Integer> freshRoofBuffer = bufferBoundaryWithRoof(this.platformColumns, reachBlocks, cappedReach);
+        for (Map.Entry<Long, Integer> e : freshRoofBuffer.entrySet()) {
+            this.bufferedFootprintXZ.merge(e.getKey(), e.getValue(), Math::max);
+        }
+
+        this.buildExclusionXZ.addAll(bufferBoundary(this.platformColumns.keySet(),
+                reachBlocks + BUILD_GAP_EXTRA_BLOCKS, cappedReach + BUILD_GAP_EXTRA_BLOCKS));
+
+        debugReport(level, player, result, attackRange, blockRange, rawReach, cappedReach);
+
+        if (BuildDebug.on()) {
+            final long micros = (System.nanoTime() - scanStartNanos) / 1000L;
+            final String sig = this.platformColumns.size() + "|" + this.bufferedFootprintXZ.size() + "|" + this.buildExclusionXZ.size()
+                    + "|" + this.full7x7Center + "|" + this.activeMobIds.size() + "|" + this.linkedPlayerIds.size();
+            BuildDebug.changeGlobal(DebugLog.Cat.ZONE, "scan|" + player.getUUID(), sig, 5000L, () ->
+                    dbgScanLine(player, standingPos, result, attackRange, blockRange, rawReach, cappedReach, reachBlocks, micros));
+        }
+    }
+
+    private BlockPos findLandingTile(BlockPos preferNearestTo, boolean requireSafe) {
+        BlockPos best = null;
+        long bestDistSq = Long.MAX_VALUE;
+        // v35: сідаємо лише туди, звідки до гравця можна дійти пішки
+        Map<Long, Integer> tiles = this.walkPlatform.isEmpty() ? this.platformColumns : this.walkPlatform;
+        for (Map.Entry<Long, Integer> entry : tiles.entrySet()) {
+            int x = PlatformScanner.unpackX(entry.getKey());
+            int z = PlatformScanner.unpackZ(entry.getKey());
+            if (requireSafe && !allNeighborsKnown(x, z)) continue;
+
+            long dx = x - preferNearestTo.getX();
+            long dz = z - preferNearestTo.getZ();
+            long distSq = dx * dx + dz * dz;
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq;
+                best = new BlockPos(x, entry.getValue(), z);
+            }
+        }
+        return best;
     }
 
     /**
@@ -644,6 +746,9 @@ public final class TowerZoneData {
         return this.full7x7Center;
     }
 
+    private record CurrentPlatform(Set<Long> columns, Set<Long> inside) {
+    }
+
     // ТИМЧАСОВИЙ DEBUG: текстовий звіт УСІМ гравцям, чиї зони зараз об'єднані сюди (щоб було видно
     // й саме об'єднання), + часточки по периметру буферної зони. Прибрати разом з рештою
     // debugMsg-викликів після тестування Фази 1.
@@ -669,73 +774,6 @@ public final class TowerZoneData {
         }
 
         spawnBoundaryParticles(level);
-    }
-
-    private void rescan(ServerLevel level, Player player, long now) {
-        // ФІКС (живий тест: "стрибаю - зона росте на 2 блоки, не на 1"): getOnPos() під час
-        // польоту (не на землі) - це НЕ реальна опорна поверхня, а груба floor(поточний_Y - 0.2)
-        // від фактичної висоти гравця в повітрі; на звичайному стрибку без буста (~1.25 блока)
-        // саме через це заокруглення воно може стрибнути одразу на 2, а не на 1, залежно від
-        // дробової частини Y, з якої стрибок почався. lastScanGameTime свідомо НЕ чіпаємо -
-        // наступний тік одразу спробує ще раз (а не жде повний новий SCAN_INTERVAL_TICKS), тож
-        // це лише невелика затримка до приземлення, а не пропущене сканування.
-        if (!player.onGround()) {
-            if (BuildDebug.on()) {
-                BuildDebug.changeGlobal(DebugLog.Cat.ZONE, "scan-air|" + player.getUUID(), "повітря", 3000L, () ->
-                        "СКАН-ЗОНИ ВІДКЛАДЕНО: гравець " + player.getName().getString() + " у повітрі (onGround=false) - getOnPos() у польоті"
-                                + " ненадійний, чекаю приземлення; lastScanGameTime не чіпаю (спроба щотіку)");
-            }
-            return;
-        }
-
-        this.lastScanGameTime = now;
-        this.predicted.remove(player.getUUID()); // v34: гравець на землі - прогноз замінює справжній скан
-        this.walkPlatform.clear();
-        final long scanStartNanos = System.nanoTime(); // v30 DEBUG: скільки мкс іде на скан (для діагностики лагів)
-
-        BlockPos standingPos = player.getOnPos().above();
-        PlatformScanner.Result result = PlatformScanner.scan(
-                level, standingPos,
-                Config.TOWER_ZONE_SCAN_RADIUS.get(),
-                Config.TOWER_ZONE_GAP_MERGE_BLOCKS.get());
-        this.walkPlatform.putAll(result.walk());
-
-        double attackRange = PlayerReachUtils.getRawEntityInteractionRange(player);
-        double blockRange = PlayerReachUtils.getRawBlockInteractionRange(player);
-        double rawReach = PlayerReachUtils.getCombinedRawReach(player); // = max(attackRange, blockRange) + 2
-        double cappedReach = PlayerReachUtils.getReachCappedForZoneSizing(player);
-        int reachBlocks = (int) Math.ceil(cappedReach);
-
-        for (Map.Entry<Long, Integer> entry : result.columns().entrySet()) {
-            // МОНОТОННО щодо ЧЛЕНСТВА (ключ ніколи не видаляється), але Y перезаписуємо на
-            // актуальний з цього скану - для посадки важливо знати РЕАЛЬНУ поверхню зараз, а не
-            // історичну (на відміну від самого факту "ця колонка колись була площею", який має
-            // лишатись назавжди заради буфера/безпеки).
-            this.platformColumns.put(entry.getKey(), entry.getValue());
-        }
-
-        this.full7x7Center = result.full7x7Center(); // "живе" значення цього скану, див. джавадок класу
-
-        // ФІКС ("дах до неба по сходах"): дах тепер рахуємо ПОКЛІТИННО від НАЙБЛИЖЧОЇ ділянки
-        // площі, а не одним глобальним максимумом по всій накопиченій площі - див. клас-джавадок
-        // і javadoc bufferBoundaryWithRoof.
-        Map<Long, Integer> freshRoofBuffer = bufferBoundaryWithRoof(this.platformColumns, reachBlocks, cappedReach);
-        for (Map.Entry<Long, Integer> e : freshRoofBuffer.entrySet()) {
-            this.bufferedFootprintXZ.merge(e.getKey(), e.getValue(), Math::max);
-        }
-
-        this.buildExclusionXZ.addAll(bufferBoundary(this.platformColumns.keySet(),
-                reachBlocks + BUILD_GAP_EXTRA_BLOCKS, cappedReach + BUILD_GAP_EXTRA_BLOCKS));
-
-        debugReport(level, player, result, attackRange, blockRange, rawReach, cappedReach);
-
-        if (BuildDebug.on()) {
-            final long micros = (System.nanoTime() - scanStartNanos) / 1000L;
-            final String sig = this.platformColumns.size() + "|" + this.bufferedFootprintXZ.size() + "|" + this.buildExclusionXZ.size()
-                    + "|" + this.full7x7Center + "|" + this.activeMobIds.size() + "|" + this.linkedPlayerIds.size();
-            BuildDebug.changeGlobal(DebugLog.Cat.ZONE, "scan|" + player.getUUID(), sig, 5000L, () ->
-                    dbgScanLine(player, standingPos, result, attackRange, blockRange, rawReach, cappedReach, reachBlocks, micros));
-        }
     }
 
     private record Predicted(BlockPos standing, Map<Long, Integer> roof, Set<Long> exclusion) {
